@@ -45,7 +45,7 @@ jobs:
       OPENWRT_VERSION: ${{ github.event.inputs.openwrt_version || 'snapshot' }}
       PROFILE_FILE: ${{ github.event.inputs.profile_file || 'openwrt/profiles/tenda-be12-pro.conf' }}
       LAN_IP: ${{ github.event.inputs.lan_ip || '192.168.31.1' }}
-      WORK_DIR: ${{ runner.temp }}/openwrt-work
+      WORK_DIR: ${{ github.workspace }}/openwrt-work
 
     steps:
       - name: Checkout iptv-rs
