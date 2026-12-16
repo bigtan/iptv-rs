@@ -6,54 +6,103 @@ on:
   pull_request:
     branches: [ main ]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  ZIG_VERSION: 0.14.1
+
 jobs:
   quality:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "quality"
+
       - name: Check formatting
         run: cargo fmt --all -- --check
+
       - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
+
       - name: Run tests
-        run: cargo test
+        run: cargo test --locked
 
   build:
     needs: quality
+    name: Build (${{ matrix.target }})
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        target:
-          - x86_64-unknown-linux-gnu
-          - aarch64-unknown-linux-gnu
-          - x86_64-unknown-linux-musl
-          - aarch64-unknown-linux-musl
+        include:
+          - target: x86_64-unknown-linux-gnu
+            use_zig: true
+            zig_target: x86_64-unknown-linux-gnu.2.17
+          - target: aarch64-unknown-linux-gnu
+            use_zig: true
+            zig_target: aarch64-unknown-linux-gnu.2.17
+          - target: x86_64-unknown-linux-musl
+            use_zig: false
+          - target: aarch64-unknown-linux-musl
+            use_zig: false
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          submodules: recursive
-      - name: Add Rust target
-        run: rustup target add ${{ matrix.target }}
-      - name: Install aarch64-linux-gnu linker
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          targets: ${{ matrix.target }}
+
+      - name: Set up Zig
+        if: matrix.use_zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Install cargo-zigbuild
+        if: matrix.use_zig
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - name: Cache Zig artifacts
+        if: matrix.use_zig
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/zig
+          key: zig-cache-${{ env.ZIG_VERSION }}-${{ matrix.zig_target }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "build-${{ matrix.target }}"
+
       - name: Build (release)
         shell: bash
         run: |
           set -euo pipefail
-          case "${{ matrix.target }}" in
-            *-musl)
-              HOST_TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"
-              RUST_LLD="$(rustc --print sysroot)/lib/rustlib/${HOST_TRIPLE}/bin/rust-lld"
-              export RUSTFLAGS="-C linker-flavor=ld.lld -C linker=${RUST_LLD}"
-              ;;
-            aarch64-unknown-linux-gnu)
-              export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="aarch64-linux-gnu-gcc"
-              ;;
-          esac
-          cargo build --release --target "${{ matrix.target }}"
+          if [ "${{ matrix.use_zig }}" = "true" ]; then
+            cargo zigbuild --release --locked --target "${{ matrix.zig_target }}"
+          else
+            HOST_TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"
+            RUST_LLD="$(rustc --print sysroot)/lib/rustlib/${HOST_TRIPLE}/bin/rust-lld"
+            export RUSTFLAGS="-C linker-flavor=ld.lld -C linker=${RUST_LLD}"
+            cargo build --release --locked --target "${{ matrix.target }}"
+          fi
+
       - name: Upload binary
         uses: actions/upload-artifact@v7
         with:
@@ -61,4 +110,3 @@ jobs:
           path: |
             target/${{ matrix.target }}/release/iptv-rs
           retention-days: 7
-    

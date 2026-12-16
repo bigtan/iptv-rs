@@ -27,7 +27,8 @@ Package layout
 
 - `iptv/`: daemon binary package, default UCI config, and procd init script.
 - `luci-app-iptv/`: LuCI UI package depending on the daemon package.
-- `configs/`: OpenWrt build `.config` files for different branches or devices.
+- `profiles/`: OpenWrt ImageBuilder device/package profiles (used by GitHub Actions).
+- `configs/`: legacy full-buildroot OpenWrt `.config` files.
 
 Expected feed usage
 -------------------
@@ -52,51 +53,43 @@ make menuconfig
 make package/iptv/compile package/luci-app-iptv/compile
 ```
 
-Before publishing packages, set `PKG_SOURCE_URL` and `PKG_HASH` in
-`iptv/Makefile` to immutable release assets. The current package supports
-prebuilt `aarch64-unknown-linux-musl` and `x86_64-unknown-linux-musl` assets
-from the upstream GitHub release.
+By default, `iptv/Makefile` downloads immutable prebuilt musl release assets
+from GitHub Releases (`aarch64` and `x86_64`). To package a locally compiled
+binary instead (skipping the release download), pass `IPTV_LOCAL_BIN`:
+
+```sh
+make package/iptv/compile \
+  IPTV_LOCAL_BIN=/path/to/iptv-rs \
+  IPTV_LOCAL_LICENSE=/path/to/LICENSE
+```
 
 GitHub Actions firmware builds
 ------------------------------
 
-The `OpenWrt Snapshot` workflow can build firmware from OpenWrt source and a
-stored `.config` file. The default config is:
+The `OpenWrt Snapshot` workflow builds `iptv-rs` directly from the current
+repository (sharing the Rust build cache), packages `iptv` and `luci-app-iptv`
+with the official OpenWrt SDK, and assembles firmware with the official OpenWrt
+ImageBuilder instead of compiling OpenWrt from source.
+
+The default ImageBuilder profile is:
 
 ```text
-openwrt/configs/mediatek-filogic-snapshot.config
+openwrt/profiles/tenda-be12-pro.conf
 ```
 
-For release branches, add a branch-specific config next to it, for example:
-
-```text
-openwrt/configs/mediatek-filogic-24.10.config
-openwrt/configs/mediatek-filogic-25.12.config
-```
-
-For a fixed OpenWrt release tag, use a tag-specific config name, for example:
-
-```text
-openwrt/configs/mediatek-filogic-v25.12.4.config
-```
+Edit `PACKAGES` in the profile file to add packages (`pkg-name`) or remove
+unwanted default packages (`-pkg-name`).
 
 When running the workflow manually, set:
 
 ```text
-openwrt_ref = master
-config_file = openwrt/configs/mediatek-filogic-snapshot.config
+openwrt_version = snapshot
+profile_file = openwrt/profiles/tenda-be12-pro.conf
 ```
 
-or, for a release branch:
+or target a fixed OpenWrt release version, for example:
 
 ```text
-openwrt_ref = openwrt-25.12
-config_file = openwrt/configs/mediatek-filogic-25.12.config
-```
-
-or, for a fixed release tag:
-
-```text
-openwrt_ref = v25.12.4
-config_file = openwrt/configs/mediatek-filogic-v25.12.4.config
+openwrt_version = 25.12.4
+profile_file = openwrt/profiles/tenda-be12-pro.conf
 ```

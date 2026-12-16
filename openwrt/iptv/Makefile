@@ -4,20 +4,26 @@ PKG_NAME:=iptv
 PKG_VERSION:=0.3.8
 PKG_RELEASE:=1
 
-PKG_SOURCE_URL:=https://github.com/bigtan/iptv-rs/releases/download/v$(PKG_VERSION)
-
-ifeq ($(ARCH),aarch64)
-  PKG_SOURCE:=iptv-rs-aarch64-unknown-linux-musl.zip
-  PKG_HASH:=80fe4f4c5d42bf0554c22bb431f4a0f7f57f8f8e914445174e36ba4b4f5a4027
-else ifeq ($(ARCH),x86_64)
-  PKG_SOURCE:=iptv-rs-x86_64-unknown-linux-musl.zip
-  PKG_HASH:=15cded5b7c7a0f0f699d8208edeef87ba5d00592814fe0c18d6248c9d59611bb
-else
-  PKG_SOURCE:=unsupported-$(ARCH).zip
+ifneq ($(strip $(IPTV_LOCAL_BIN)),)
+  PKG_SOURCE:=
+  PKG_SOURCE_URL:=
   PKG_HASH:=skip
-endif
+else
+  PKG_SOURCE_URL:=https://github.com/bigtan/iptv-rs/releases/download/v$(PKG_VERSION)
 
-UNPACK_CMD=unzip -q -d $(PKG_BUILD_DIR) $(DL_DIR)/$(PKG_SOURCE)
+  ifeq ($(ARCH),aarch64)
+    PKG_SOURCE:=iptv-rs-aarch64-unknown-linux-musl.zip
+    PKG_HASH:=80fe4f4c5d42bf0554c22bb431f4a0f7f57f8f8e914445174e36ba4b4f5a4027
+  else ifeq ($(ARCH),x86_64)
+    PKG_SOURCE:=iptv-rs-x86_64-unknown-linux-musl.zip
+    PKG_HASH:=15cded5b7c7a0f0f699d8208edeef87ba5d00592814fe0c18d6248c9d59611bb
+  else
+    PKG_SOURCE:=unsupported-$(ARCH).zip
+    PKG_HASH:=skip
+  endif
+
+  UNPACK_CMD=unzip -q -d $(PKG_BUILD_DIR) $(DL_DIR)/$(PKG_SOURCE)
+endif
 
 PKG_LICENSE:=AGPL-3.0-only
 PKG_LICENSE_FILES:=LICENSE
@@ -41,7 +47,13 @@ endef
 define Build/Compile
 endef
 
-ifeq ($(filter aarch64 x86_64,$(ARCH)),)
+ifneq ($(strip $(IPTV_LOCAL_BIN)),)
+define Build/Prepare
+	mkdir -p $(PKG_BUILD_DIR)
+	$(CP) $(IPTV_LOCAL_BIN) $(PKG_BUILD_DIR)/iptv-rs
+	$(if $(strip $(IPTV_LOCAL_LICENSE)),$(CP) $(IPTV_LOCAL_LICENSE) $(PKG_BUILD_DIR)/LICENSE)
+endef
+else ifeq ($(filter aarch64 x86_64,$(ARCH)),)
 define Build/Prepare
 	$(error Prebuilt iptv-rs release binaries are only available for aarch64 and x86_64 musl)
 endef
