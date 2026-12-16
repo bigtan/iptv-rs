@@ -101,35 +101,75 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential curl file gawk gettext git libncurses-dev \
+            aria2 build-essential curl file gawk gettext git libncurses-dev \
             libssl-dev pigz python3 rsync unzip wget xz-utils zlib1g-dev zstd
 
-      - name: Download and verify OpenWrt SDK and ImageBuilder
+      - name: Resolve OpenWrt SDK and ImageBuilder checksums
+        id: openwrt_meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK_DIR/downloads"
+          curl -fsSL --retry 3 "${OPENWRT_BASE_URL}/sha256sums" -o "$WORK_DIR/downloads/sha256sums"
+
+          SDK_LINE="$(grep -E '\*openwrt-sdk-.*\.Linux-x86_64\.tar\.(zst|xz)$' "$WORK_DIR/downloads/sha256sums" | head -n 1)"
+          IB_LINE="$(grep -E '\*openwrt-imagebuilder-.*\.Linux-x86_64\.tar\.(zst|xz)$' "$WORK_DIR/downloads/sha256sums" | head -n 1)"
+          test -n "$SDK_LINE"
+          test -n "$IB_LINE"
+
+          SDK_SHA="${SDK_LINE%% *}"
+          IB_SHA="${IB_LINE%% *}"
+          SDK_FILE="${SDK_LINE#*\*}"
+          IB_FILE="${IB_LINE#*\*}"
+
+          {
+            echo "SDK_LINE=${SDK_LINE}"
+            echo "IB_LINE=${IB_LINE}"
+            echo "SDK_FILE=${SDK_FILE}"
+            echo "IB_FILE=${IB_FILE}"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "sdk_sha=${SDK_SHA}"
+            echo "ib_sha=${IB_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Cache OpenWrt SDK and ImageBuilder archives
+        id: openwrt_cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            ${{ env.WORK_DIR }}/downloads/${{ env.SDK_FILE }}
+            ${{ env.WORK_DIR }}/downloads/${{ env.IB_FILE }}
+          key: openwrt-archives-${{ env.TARGET }}-${{ env.SUBTARGET }}-${{ steps.openwrt_meta.outputs.sdk_sha }}-${{ steps.openwrt_meta.outputs.ib_sha }}
+
+      - name: Download and extract OpenWrt SDK and ImageBuilder
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$WORK_DIR/downloads" "$WORK_DIR/sdk" "$WORK_DIR/imagebuilder"
           cd "$WORK_DIR/downloads"
 
-          curl -fsSL --retry 3 "${OPENWRT_BASE_URL}/sha256sums" -o sha256sums
-
-          SDK_LINE="$(grep -E '\*openwrt-sdk-.*\.Linux-x86_64\.tar\.(zst|xz)$' sha256sums | head -n 1)"
-          IB_LINE="$(grep -E '\*openwrt-imagebuilder-.*\.Linux-x86_64\.tar\.(zst|xz)$' sha256sums | head -n 1)"
-          test -n "$SDK_LINE"
-          test -n "$IB_LINE"
-
-          SDK_FILE="${SDK_LINE#*\*}"
-          IB_FILE="${IB_LINE#*\*}"
-
-          echo "Downloading SDK: ${SDK_FILE}"
-          curl -fsSL --retry 3 "${OPENWRT_BASE_URL}/${SDK_FILE}" -o "$SDK_FILE"
-          echo "Downloading ImageBuilder: ${IB_FILE}"
-          curl -fsSL --retry 3 "${OPENWRT_BASE_URL}/${IB_FILE}" -o "$IB_FILE"
+          if [ "${{ steps.openwrt_cache.outputs.cache-hit }}" != "true" ]; then
+            echo "Downloading SDK (${SDK_FILE}) and ImageBuilder (${IB_FILE}) in parallel..."
+            printf '%s\n  out=%s\n%s\n  out=%s\n' \
+              "${OPENWRT_BASE_URL}/${SDK_FILE}" "${SDK_FILE}" \
+              "${OPENWRT_BASE_URL}/${IB_FILE}" "${IB_FILE}" | \
+              aria2c --console-log-level=warn --summary-interval=0 \
+                -x 8 -s 8 -k 1M -j 2 --max-tries=5 --retry-wait=3 \
+                --auto-file-renaming=false --allow-overwrite=true \
+                -i -
+          else
+            echo "Using cached SDK (${SDK_FILE}) and ImageBuilder (${IB_FILE})"
+          fi
 
           printf '%s\n%s\n' "$SDK_LINE" "$IB_LINE" | sha256sum -c -
 
-          tar --auto-compress -xf "$SDK_FILE" -C "$WORK_DIR/sdk" --strip-components=1
-          tar --auto-compress -xf "$IB_FILE" -C "$WORK_DIR/imagebuilder" --strip-components=1
+          tar --auto-compress -xf "$SDK_FILE" -C "$WORK_DIR/sdk" --strip-components=1 &
+          PID_SDK=$!
+          tar --auto-compress -xf "$IB_FILE" -C "$WORK_DIR/imagebuilder" --strip-components=1 &
+          PID_IB=$!
+          wait "$PID_SDK" "$PID_IB"
 
       - name: Build iptv and luci-app-iptv packages with SDK
         working-directory: ${{ env.WORK_DIR }}/sdk
