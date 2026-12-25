@@ -15,6 +15,9 @@ pub(crate) struct Args {
     #[arg(short = 'i', long)]
     pub(crate) imei: Option<String>,
 
+    #[arg(long)]
+    pub(crate) eds_url: Option<String>,
+
     #[arg(short = 'b', long)]
     pub(crate) bind: Option<String>,
 
@@ -23,6 +26,9 @@ pub(crate) struct Args {
 
     #[arg(long)]
     pub(crate) workers: Option<usize>,
+
+    #[arg(long)]
+    pub(crate) max_streams: Option<usize>,
 
     #[arg(short = 'a', long)]
     pub(crate) address: Option<String>,
@@ -52,9 +58,11 @@ pub(crate) struct UpstreamCredentials {
 #[derive(Clone, Debug)]
 pub(crate) struct EffectiveArgs {
     pub(crate) upstream: Option<UpstreamCredentials>,
+    pub(crate) eds_url: String,
     pub(crate) bind: String,
     pub(crate) bind_interface: Option<String>,
     pub(crate) workers: Option<usize>,
+    pub(crate) max_streams: usize,
     pub(crate) interface: Option<String>,
     pub(crate) udp_proxy: bool,
     pub(crate) rtsp_proxy: bool,

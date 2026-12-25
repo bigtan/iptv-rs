@@ -1,18 +1,16 @@
 use crate::{
-    AppState, ManageTestResult, ReloadError, START_TIME, build_local_entries, check_auth,
-    get_channel_list_raw, get_channels_cached, html_escape,
-    playlist::{
-        EntryBuildContext, add_alias_and_resolution_for_name, finalize_entries,
-        resolve_group_for_alias,
-    },
-    protect_local_entry_urls, redacted_config, reload_runtime_config, with_auth_cookie,
+    AppState, ClientEntryContext, ManageTestResult, ReloadError, START_TIME,
+    build_finalized_entries, check_auth, get_channel_list_raw, get_channels_cached, html_escape,
+    playlist::{EntryBuildContext, add_alias_and_resolution_for_name, resolve_group_for_alias},
+    redacted_config, reload_runtime_config, with_auth_cookie,
 };
 use actix_web::{
     HttpRequest, HttpResponse, Responder, get,
     http::header,
     post,
-    web::{Data, Query},
+    web::{Bytes, Data, Query},
 };
+use log::warn;
 use std::collections::BTreeMap;
 
 #[get("/manage/config")]
@@ -161,28 +159,10 @@ pub(crate) async fn manage_channels(
         );
     }
 
-    let scheme = req.connection_info().scheme().to_owned();
-    let host = req.connection_info().host().to_owned();
-    let user_agent = req
-        .headers()
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("Unknown");
-    let is_kodi = user_agent.to_ascii_lowercase().contains("kodi");
-    let playseek = if is_kodi {
-        "{utc:YmdHMS}-{utcend:YmdHMS}"
-    } else {
-        "${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}"
-    };
+    let client_ctx = ClientEntryContext::from_req(&req);
     let output_args = &runtime.effective_args;
     let limit = params.get("limit").and_then(|v| v.parse::<usize>().ok());
-    let cache_key = format!(
-        "{scheme}|{host}|{is_kodi}|{}|{}|{}|{}",
-        output_args.udp_proxy,
-        output_args.rtsp_proxy,
-        output_args.fcc_enabled,
-        limit.unwrap_or(usize::MAX)
-    );
+    let cache_key = client_ctx.cache_key(output_args, Some(limit));
     if let Some(text) = state.caches.get_manage_json(&cache_key) {
         return with_auth_cookie(
             &req,
@@ -197,41 +177,26 @@ pub(crate) async fn manage_channels(
     let expected_gen = state.caches.generation();
     let channels = match get_channels_cached(&state, output_args, false).await {
         Ok(ch) => ch,
-        Err(e) => return HttpResponse::InternalServerError().body(format!("Error: {}", e)),
+        Err(e) => {
+            warn!("Failed to fetch channels for /manage/channels: {e}");
+            return HttpResponse::InternalServerError().body(format!("Error: {}", e));
+        }
     };
     let live = state.runtime();
-    let mut entries = build_local_entries(
-        channels,
-        &live.effective_args,
-        &scheme,
-        &host,
-        playseek,
-        0,
-        limit,
-    );
-    let ctx = EntryBuildContext {
-        config: &live.config,
-        compiled: &live.compiled,
-    };
-    protect_local_entry_urls(&mut entries, &live.config);
-    let mut entries = finalize_entries(entries, &ctx);
-    if let Some(limit) = limit
-        && entries.len() > limit
-    {
-        entries.truncate(limit);
-    }
+    let entries = build_finalized_entries(&channels, &live, &client_ctx, limit);
     match serde_json::to_string_pretty(&entries) {
         Ok(text) => {
+            let bytes = Bytes::from(text);
             state
                 .caches
-                .put_manage_json(expected_gen, cache_key, text.clone());
+                .put_manage_json(expected_gen, cache_key, bytes.clone());
             with_auth_cookie(
                 &req,
                 &live.config,
                 "manage",
                 HttpResponse::Ok()
                     .content_type("application/json")
-                    .body(text),
+                    .body(bytes),
             )
         }
         Err(e) => HttpResponse::InternalServerError().body(format!("Error: {}", e)),
@@ -276,8 +241,11 @@ pub(crate) async fn manage_channels_raw(state: Data<AppState>, req: HttpRequest)
     )
     .await
     {
-        Ok(text) => text,
-        Err(e) => return HttpResponse::InternalServerError().body(format!("Error: {}", e)),
+        Ok(text) => Bytes::from(text),
+        Err(e) => {
+            warn!("Failed to fetch raw channel list: {e}");
+            return HttpResponse::InternalServerError().body(format!("Error: {}", e));
+        }
     };
     state
         .caches
@@ -324,27 +292,9 @@ pub(crate) async fn manage_channels_html(
         );
     }
 
-    let scheme = req.connection_info().scheme().to_owned();
-    let host = req.connection_info().host().to_owned();
-    let user_agent = req
-        .headers()
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("Unknown");
-    let is_kodi = user_agent.to_ascii_lowercase().contains("kodi");
-    let playseek = if is_kodi {
-        "{utc:YmdHMS}-{utcend:YmdHMS}"
-    } else {
-        "${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}"
-    };
+    let client_ctx = ClientEntryContext::from_req(&req);
     let output_args = &runtime.effective_args;
-    let cache_key = format!(
-        "{scheme}|{host}|{is_kodi}|{}|{}|{}|{}",
-        output_args.udp_proxy,
-        output_args.rtsp_proxy,
-        output_args.fcc_enabled,
-        limit.unwrap_or(usize::MAX)
-    );
+    let cache_key = client_ctx.cache_key(output_args, Some(limit));
     if let Some(html) = state.caches.get_manage_html(&cache_key) {
         return with_auth_cookie(
             &req,
@@ -359,31 +309,15 @@ pub(crate) async fn manage_channels_html(
     let expected_gen = state.caches.generation();
     let channels = match get_channels_cached(&state, output_args, false).await {
         Ok(ch) => ch,
-        Err(e) => return HttpResponse::InternalServerError().body(format!("Error: {}", e)),
+        Err(e) => {
+            warn!("Failed to fetch channels for /manage/channels/html: {e}");
+            return HttpResponse::InternalServerError().body(format!("Error: {}", e));
+        }
     };
     let live = state.runtime();
-    let mut entries = build_local_entries(
-        channels,
-        &live.effective_args,
-        &scheme,
-        &host,
-        playseek,
-        0,
-        limit,
-    );
-    let ctx = EntryBuildContext {
-        config: &live.config,
-        compiled: &live.compiled,
-    };
-    protect_local_entry_urls(&mut entries, &live.config);
-    let mut entries = finalize_entries(entries, &ctx);
-    if let Some(limit) = limit
-        && entries.len() > limit
-    {
-        entries.truncate(limit);
-    }
+    let entries = build_finalized_entries(&channels, &live, &client_ctx, limit);
 
-    let html = super::views::render_channels(&entries, limit);
+    let html = Bytes::from(super::views::render_channels(&entries, limit));
     state
         .caches
         .put_manage_html(expected_gen, cache_key, html.clone());

@@ -1,4 +1,5 @@
 use crate::iptv::Channel;
+use actix_web::web::Bytes;
 use anyhow::{Result, anyhow};
 use std::{
     collections::HashMap,
@@ -11,19 +12,14 @@ use std::{
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-pub(crate) struct CachedText {
-    pub(crate) expires_at: Instant,
-    pub(crate) body: String,
-}
-
 pub(crate) struct CachedChannels {
     pub(crate) expires_at: Instant,
-    pub(crate) channels: Vec<Channel>,
+    pub(crate) channels: Arc<[Channel]>,
 }
 
 pub(crate) struct CachedBytes {
     pub(crate) expires_at: Instant,
-    pub(crate) body: Vec<u8>,
+    pub(crate) body: Bytes,
 }
 
 pub(crate) const PLAYLIST_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -135,13 +131,13 @@ impl FlightTable {
 
 pub(crate) struct CacheStore {
     generation: AtomicU64,
-    playlist: Mutex<HashMap<String, CachedText>>,
-    xmltv: Mutex<HashMap<String, CachedText>>,
-    manage_json: Mutex<HashMap<String, CachedText>>,
-    manage_html: Mutex<HashMap<String, CachedText>>,
-    manage_raw: Mutex<HashMap<String, CachedText>>,
-    stale_playlists: Mutex<HashMap<String, String>>,
-    stale_xmltv: Mutex<HashMap<String, String>>,
+    playlist: Mutex<HashMap<String, CachedBytes>>,
+    xmltv: Mutex<HashMap<String, CachedBytes>>,
+    manage_json: Mutex<HashMap<String, CachedBytes>>,
+    manage_html: Mutex<HashMap<String, CachedBytes>>,
+    manage_raw: Mutex<HashMap<String, CachedBytes>>,
+    stale_playlists: Mutex<HashMap<String, Bytes>>,
+    stale_xmltv: Mutex<HashMap<String, Bytes>>,
     upstream_channels: Mutex<HashMap<String, CachedChannels>>,
     icons: Mutex<HashMap<String, CachedBytes>>,
     upstream_flights: FlightTable,
@@ -213,18 +209,20 @@ impl CacheStore {
         self.icons.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
-    pub(crate) fn get_playlist(&self, key: &str) -> Option<String> {
-        get_text(&self.playlist, key)
+    pub(crate) fn get_playlist(&self, key: &str) -> Option<Bytes> {
+        get_bytes(&self.playlist, key)
     }
 
-    pub(crate) fn put_playlist(&self, expected_gen: u64, key: String, body: String) {
-        put_text(
+    pub(crate) fn put_playlist(&self, expected_gen: u64, key: String, body: impl Into<Bytes>) {
+        let body = body.into();
+        put_bytes(
             &self.playlist,
             &self.generation,
             expected_gen,
             key.clone(),
             body.clone(),
             PLAYLIST_CACHE_TTL,
+            MAX_OUTPUT_CACHE_ENTRIES,
         );
         put_stale(
             &self.stale_playlists,
@@ -235,7 +233,7 @@ impl CacheStore {
         );
     }
 
-    pub(crate) fn get_stale_playlist(&self, key: &str) -> Option<String> {
+    pub(crate) fn get_stale_playlist(&self, key: &str) -> Option<Bytes> {
         self.stale_playlists
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -243,23 +241,25 @@ impl CacheStore {
             .cloned()
     }
 
-    pub(crate) fn get_xmltv(&self, key: &str) -> Option<String> {
-        get_text(&self.xmltv, key)
+    pub(crate) fn get_xmltv(&self, key: &str) -> Option<Bytes> {
+        get_bytes(&self.xmltv, key)
     }
 
-    pub(crate) fn put_xmltv(&self, expected_gen: u64, key: String, body: String) {
-        put_text(
+    pub(crate) fn put_xmltv(&self, expected_gen: u64, key: String, body: impl Into<Bytes>) {
+        let body = body.into();
+        put_bytes(
             &self.xmltv,
             &self.generation,
             expected_gen,
             key.clone(),
             body.clone(),
             XMLTV_CACHE_TTL,
+            MAX_OUTPUT_CACHE_ENTRIES,
         );
         put_stale(&self.stale_xmltv, &self.generation, expected_gen, key, body);
     }
 
-    pub(crate) fn get_stale_xmltv(&self, key: &str) -> Option<String> {
+    pub(crate) fn get_stale_xmltv(&self, key: &str) -> Option<Bytes> {
         self.stale_xmltv
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -267,62 +267,74 @@ impl CacheStore {
             .cloned()
     }
 
-    pub(crate) fn get_manage_json(&self, key: &str) -> Option<String> {
-        get_text(&self.manage_json, key)
+    pub(crate) fn get_manage_json(&self, key: &str) -> Option<Bytes> {
+        get_bytes(&self.manage_json, key)
     }
 
-    pub(crate) fn put_manage_json(&self, expected_gen: u64, key: String, body: String) {
-        put_text(
+    pub(crate) fn put_manage_json(&self, expected_gen: u64, key: String, body: impl Into<Bytes>) {
+        put_bytes(
             &self.manage_json,
             &self.generation,
             expected_gen,
             key,
-            body,
+            body.into(),
             MANAGE_CACHE_TTL,
+            MAX_OUTPUT_CACHE_ENTRIES,
         );
     }
 
-    pub(crate) fn get_manage_html(&self, key: &str) -> Option<String> {
-        get_text(&self.manage_html, key)
+    pub(crate) fn get_manage_html(&self, key: &str) -> Option<Bytes> {
+        get_bytes(&self.manage_html, key)
     }
 
-    pub(crate) fn put_manage_html(&self, expected_gen: u64, key: String, body: String) {
-        put_text(
+    pub(crate) fn put_manage_html(&self, expected_gen: u64, key: String, body: impl Into<Bytes>) {
+        put_bytes(
             &self.manage_html,
             &self.generation,
             expected_gen,
             key,
-            body,
+            body.into(),
             MANAGE_CACHE_TTL,
+            MAX_OUTPUT_CACHE_ENTRIES,
         );
     }
 
-    pub(crate) fn get_manage_raw(&self, key: &str) -> Option<String> {
-        get_text(&self.manage_raw, key)
+    pub(crate) fn get_manage_raw(&self, key: &str) -> Option<Bytes> {
+        get_bytes(&self.manage_raw, key)
     }
 
-    pub(crate) fn put_manage_raw(&self, expected_gen: u64, key: String, body: String) {
-        put_text(
+    pub(crate) fn put_manage_raw(&self, expected_gen: u64, key: String, body: impl Into<Bytes>) {
+        put_bytes(
             &self.manage_raw,
             &self.generation,
             expected_gen,
             key,
-            body,
+            body.into(),
             MANAGE_CACHE_TTL,
+            MAX_OUTPUT_CACHE_ENTRIES,
         );
     }
 
-    fn get_channels(&self, key: &str) -> Option<Vec<Channel>> {
+    fn get_channels(&self, key: &str) -> Option<Arc<[Channel]>> {
         let mut cache = self
             .upstream_channels
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        cache.retain(|_, cached| cached.expires_at > now);
-        cache.get(key).map(|cached| cached.channels.clone())
+        let cached = cache.get(key)?;
+        if cached.expires_at <= Instant::now() {
+            cache.remove(key);
+            return None;
+        }
+        Some(Arc::clone(&cached.channels))
     }
 
-    fn put_channels(&self, expected_gen: u64, key: String, channels: Vec<Channel>, ttl: Duration) {
+    fn put_channels(
+        &self,
+        expected_gen: u64,
+        key: String,
+        channels: Arc<[Channel]>,
+        ttl: Duration,
+    ) {
         let mut cache = self
             .upstream_channels
             .lock()
@@ -354,7 +366,7 @@ impl CacheStore {
         key: String,
         ttl: Duration,
         fetch: F,
-    ) -> Result<Vec<Channel>>
+    ) -> Result<Arc<[Channel]>>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Vec<Channel>>>,
@@ -369,50 +381,31 @@ impl CacheStore {
         }
 
         let expected_gen = self.generation();
-        let channels = fetch().await?;
-        self.put_channels(expected_gen, key, channels.clone(), ttl);
+        let channels: Arc<[Channel]> = fetch().await?.into();
+        self.put_channels(expected_gen, key, Arc::clone(&channels), ttl);
         Ok(channels)
     }
 
-    fn get_icon(&self, key: &str) -> Option<Vec<u8>> {
-        let mut cache = self.icons.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        cache.retain(|_, cached| cached.expires_at > now);
-        cache.get(key).map(|cached| cached.body.clone())
+    fn get_icon(&self, key: &str) -> Option<Bytes> {
+        get_bytes(&self.icons, key)
     }
 
-    fn put_icon(&self, expected_gen: u64, key: String, body: Vec<u8>, ttl: Duration) {
-        let mut cache = self.icons.lock().unwrap_or_else(|e| e.into_inner());
-        if self.generation.load(Ordering::Acquire) != expected_gen {
-            return;
-        }
-        let now = Instant::now();
-        cache.retain(|_, cached| cached.expires_at > now);
-        if cache.len() >= MAX_ICON_CACHE_ENTRIES
-            && let Some(oldest) = cache
-                .iter()
-                .min_by_key(|(_, cached)| cached.expires_at)
-                .map(|(k, _)| k.clone())
-        {
-            cache.remove(&oldest);
-        }
-        cache.insert(
+    fn put_icon(&self, expected_gen: u64, key: String, body: Bytes, ttl: Duration) {
+        put_bytes(
+            &self.icons,
+            &self.generation,
+            expected_gen,
             key,
-            CachedBytes {
-                expires_at: now + ttl,
-                body,
-            },
+            body,
+            ttl,
+            MAX_ICON_CACHE_ENTRIES,
         );
     }
 
-    pub(crate) async fn get_or_try_init_icon<F, Fut>(
-        &self,
-        key: String,
-        fetch: F,
-    ) -> Result<Vec<u8>>
+    pub(crate) async fn get_or_try_init_icon<F, Fut>(&self, key: String, fetch: F) -> Result<Bytes>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Vec<u8>>>,
+        Fut: Future<Output = Result<Bytes>>,
     {
         if let Some(icon) = self.get_icon(&key) {
             return Ok(icon);
@@ -435,7 +428,7 @@ impl CacheStore {
     }
 }
 
-fn get_text(cache: &Mutex<HashMap<String, CachedText>>, key: &str) -> Option<String> {
+fn get_bytes(cache: &Mutex<HashMap<String, CachedBytes>>, key: &str) -> Option<Bytes> {
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     let cached = cache.get(key)?;
     if cached.expires_at <= Instant::now() {
@@ -445,13 +438,14 @@ fn get_text(cache: &Mutex<HashMap<String, CachedText>>, key: &str) -> Option<Str
     Some(cached.body.clone())
 }
 
-fn put_text(
-    cache: &Mutex<HashMap<String, CachedText>>,
+fn put_bytes(
+    cache: &Mutex<HashMap<String, CachedBytes>>,
     generation: &AtomicU64,
     expected_gen: u64,
     key: String,
-    body: String,
+    body: Bytes,
     ttl: Duration,
+    max_entries: usize,
 ) {
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     if generation.load(Ordering::Acquire) != expected_gen {
@@ -459,7 +453,8 @@ fn put_text(
     }
     let now = Instant::now();
     cache.retain(|_, cached| cached.expires_at > now);
-    if cache.len() >= MAX_OUTPUT_CACHE_ENTRIES
+    if cache.len() >= max_entries
+        && !cache.contains_key(&key)
         && let Some(oldest) = cache
             .iter()
             .min_by_key(|(_, cached)| cached.expires_at)
@@ -469,7 +464,7 @@ fn put_text(
     }
     cache.insert(
         key,
-        CachedText {
+        CachedBytes {
             expires_at: now + ttl,
             body,
         },
@@ -477,11 +472,11 @@ fn put_text(
 }
 
 fn put_stale(
-    cache: &Mutex<HashMap<String, String>>,
+    cache: &Mutex<HashMap<String, Bytes>>,
     generation: &AtomicU64,
     expected_gen: u64,
     key: String,
-    body: String,
+    body: Bytes,
 ) {
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     if generation.load(Ordering::Acquire) != expected_gen {
@@ -507,13 +502,14 @@ mod tests {
         let caches = CacheStore::new();
         let epoch = caches.generation();
 
-        put_text(
+        put_bytes(
             &caches.playlist,
             &caches.generation,
             epoch,
             "expired".to_string(),
-            "body".to_string(),
+            Bytes::from_static(b"body"),
             Duration::ZERO,
+            MAX_OUTPUT_CACHE_ENTRIES,
         );
         assert!(caches.get_playlist("expired").is_none());
 
@@ -624,8 +620,13 @@ mod tests {
     async fn clear_all_generation_prevents_pre_reload_stale_writes() {
         let caches = Arc::new(CacheStore::new());
         let old_gen = caches.generation();
-        caches.put_playlist(old_gen, "p".to_string(), "before".to_string());
-        assert_eq!(caches.get_playlist("p").as_deref(), Some("before"));
+        caches.put_playlist(old_gen, "p".to_string(), "before");
+        assert_eq!(caches.get_playlist("p").as_deref(), Some(&b"before"[..]));
+        // Active and stale playlist entries share the exact same underlying Bytes allocation.
+        assert_eq!(
+            caches.get_playlist("p").unwrap().as_ptr(),
+            caches.get_stale_playlist("p").unwrap().as_ptr()
+        );
 
         let entered = Arc::new(Notify::new());
         let finish = Arc::new(Notify::new());
@@ -638,7 +639,7 @@ mod tests {
                 .get_or_try_init_icon("logo-1".to_string(), || async move {
                     entered_bg.notify_one();
                     finish_bg.notified().await;
-                    Ok(vec![1, 2, 3])
+                    Ok(Bytes::from_static(&[1, 2, 3]))
                 })
                 .await
                 .unwrap()
@@ -651,14 +652,14 @@ mod tests {
         assert!(caches.get_playlist("p").is_none());
 
         // Stale output write using `old_gen` must be ignored.
-        caches.put_playlist(old_gen, "p".to_string(), "stale".to_string());
+        caches.put_playlist(old_gen, "p".to_string(), "stale");
         assert!(caches.get_playlist("p").is_none());
         assert!(caches.get_stale_playlist("p").is_none());
 
         // Let the pre-reload icon task finish; it still returns bytes to its own
         // caller, but must NOT populate the post-reload cache.
         finish.notify_one();
-        assert_eq!(bg.await.unwrap(), vec![1, 2, 3]);
+        assert_eq!(bg.await.unwrap(), Bytes::from_static(&[1, 2, 3]));
         assert!(caches.get_icon("logo-1").is_none());
     }
 }

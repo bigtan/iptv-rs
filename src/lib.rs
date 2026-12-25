@@ -1,4 +1,8 @@
-use actix_web::{App, HttpServer, web::Data};
+use actix_web::{
+    App, HttpRequest, HttpServer,
+    http::header,
+    web::{Bytes, Data},
+};
 use anyhow::{Result, anyhow};
 use clap::Parser;
 use log::{debug, error, info, warn};
@@ -11,6 +15,7 @@ use std::{
     sync::{Arc, OnceLock, RwLock},
     time::Duration,
 };
+use tokio_util::sync::CancellationToken;
 
 mod auth;
 use auth::{check_auth, with_auth_cookie};
@@ -22,7 +27,7 @@ mod args;
 use args::{Args, EffectiveArgs, UpstreamCredentials};
 
 mod iptv;
-use iptv::{Channel, get_channel_list_raw, get_channels, get_icon};
+use iptv::{Channel, DEFAULT_EDS_URL, get_channel_list_raw, get_channels, get_icon};
 
 mod upstream_auth;
 use upstream_auth::{AUTH_REFRESH_INTERVAL, UpstreamAuthManager};
@@ -48,7 +53,7 @@ mod cache;
 use cache::{CHANNEL_CACHE_TTL, CacheStore, EPG_CACHE_TTL};
 
 mod playlist;
-use playlist::{ChannelEntry, apply_alias};
+use playlist::{ChannelEntry, EntryBuildContext, apply_alias, finalize_entries};
 
 pub(crate) static START_TIME: OnceLock<std::time::SystemTime> = OnceLock::new();
 
@@ -127,6 +132,16 @@ pub(crate) fn build_effective_args(args: &Args, config: &Config) -> Result<Effec
         return Err(anyhow!("workers must be at least 1"));
     }
 
+    let max_streams = args.max_streams.unwrap_or(app.max_streams);
+    if max_streams == 0 {
+        return Err(anyhow!("max_streams must be at least 1"));
+    }
+
+    let eds_url = normalize_opt(args.eds_url.clone())
+        .or_else(|| normalize_opt(Some(app.eds_url.clone())))
+        .unwrap_or_else(|| DEFAULT_EDS_URL.to_string());
+    reqwest::Url::parse(&eds_url).map_err(|e| anyhow!("Invalid eds_url `{eds_url}`: {e}"))?;
+
     let user = normalize_opt(merge_opt(args.user.clone(), app.user.clone()));
     let passwd = normalize_opt(merge_opt(args.passwd.clone(), app.passwd.clone()));
     let mac = normalize_opt(merge_opt(args.mac.clone(), app.mac.clone()));
@@ -164,9 +179,11 @@ pub(crate) fn build_effective_args(args: &Args, config: &Config) -> Result<Effec
 
     Ok(EffectiveArgs {
         upstream,
+        eds_url,
         bind,
         bind_interface,
         workers,
+        max_streams,
         interface,
         udp_proxy,
         rtsp_proxy,
@@ -179,12 +196,13 @@ pub(crate) fn build_effective_args(args: &Args, config: &Config) -> Result<Effec
 
 pub(crate) fn upstream_cache_key(
     creds: &UpstreamCredentials,
+    eds_url: &str,
     interface: Option<&str>,
     need_epg: bool,
 ) -> String {
     let identity = format!(
-        "{}\0{}\0{}\0{}\0{}\0{:?}",
-        creds.user, creds.passwd, creds.mac, creds.imei, creds.address, interface,
+        "{}\0{}\0{}\0{}\0{}\0{}\0{:?}",
+        eds_url, creds.user, creds.passwd, creds.mac, creds.imei, creds.address, interface,
     );
     format!("{:x}|epg={need_epg}", md5::compute(identity.as_bytes()))
 }
@@ -193,11 +211,11 @@ pub(crate) async fn get_channels_cached(
     state: &AppState,
     args: &EffectiveArgs,
     need_epg: bool,
-) -> Result<Vec<Channel>> {
+) -> Result<Arc<[Channel]>> {
     let Some(creds) = args.upstream.as_ref() else {
-        return Ok(Vec::new());
+        return Ok(Arc::from([]));
     };
-    let key = upstream_cache_key(creds, args.interface.as_deref(), need_epg);
+    let key = upstream_cache_key(creds, &args.eds_url, args.interface.as_deref(), need_epg);
     let ttl = if need_epg {
         EPG_CACHE_TTL
     } else {
@@ -219,15 +237,16 @@ pub(crate) async fn get_channels_cached(
 pub(crate) async fn get_icon_cached(
     state: &AppState,
     creds: &UpstreamCredentials,
+    eds_url: &str,
     interface: Option<&str>,
     id: &str,
-) -> Result<Vec<u8>> {
+) -> Result<Bytes> {
     let key = format!(
         "{:x}|{}",
         md5::compute(
             format!(
-                "{}\0{}\0{}\0{:?}",
-                creds.user, creds.passwd, creds.mac, interface
+                "{}\0{}\0{}\0{}\0{:?}",
+                eds_url, creds.user, creds.passwd, creds.mac, interface
             )
             .as_bytes()
         ),
@@ -246,18 +265,98 @@ fn rewrite_rtsp_url(raw: &str, rtsp_proxy: bool, scheme: &str, host: &str) -> St
     raw.to_string()
 }
 
+pub(crate) struct ClientEntryContext {
+    pub(crate) scheme: String,
+    pub(crate) host: String,
+    pub(crate) is_kodi: bool,
+    pub(crate) playseek: &'static str,
+}
+
+impl ClientEntryContext {
+    pub(crate) fn from_req(req: &HttpRequest) -> Self {
+        let info = req.connection_info();
+        let scheme = info.scheme().to_owned();
+        let host = info.host().to_owned();
+        let user_agent = req
+            .headers()
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("Unknown");
+        let is_kodi = user_agent.to_ascii_lowercase().contains("kodi");
+        let playseek = if is_kodi {
+            "{utc:YmdHMS}-{utcend:YmdHMS}"
+        } else {
+            "${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}"
+        };
+        Self {
+            scheme,
+            host,
+            is_kodi,
+            playseek,
+        }
+    }
+
+    pub(crate) fn cache_key(&self, args: &EffectiveArgs, limit: Option<Option<usize>>) -> String {
+        match limit {
+            None => format!(
+                "{}|{}|{}|{}|{}|{}",
+                self.scheme,
+                self.host,
+                self.is_kodi,
+                args.udp_proxy,
+                args.rtsp_proxy,
+                args.fcc_enabled
+            ),
+            Some(limit) => format!(
+                "{}|{}|{}|{}|{}|{}|{}",
+                self.scheme,
+                self.host,
+                self.is_kodi,
+                args.udp_proxy,
+                args.rtsp_proxy,
+                args.fcc_enabled,
+                limit.unwrap_or(usize::MAX)
+            ),
+        }
+    }
+}
+
+pub(crate) fn build_finalized_entries(
+    channels: &[Channel],
+    runtime: &RuntimeConfig,
+    client: &ClientEntryContext,
+    limit: Option<usize>,
+) -> Vec<ChannelEntry> {
+    let mut entries = build_local_entries(
+        channels,
+        &runtime.effective_args,
+        &client.scheme,
+        &client.host,
+        client.playseek,
+        0,
+    );
+    protect_local_entry_urls(&mut entries, &runtime.config);
+    let ctx = EntryBuildContext {
+        config: &runtime.config,
+        compiled: &runtime.compiled,
+    };
+    let mut entries = finalize_entries(entries, &ctx);
+    if let Some(limit) = limit {
+        entries.truncate(limit);
+    }
+    entries
+}
+
 pub(crate) fn build_local_entries(
-    channels: Vec<Channel>,
+    channels: &[Channel],
     args: &EffectiveArgs,
     scheme: &str,
     host: &str,
     playseek: &str,
     start_index: usize,
-    limit: Option<usize>,
 ) -> Vec<ChannelEntry> {
-    let capacity = limit.unwrap_or(channels.len()).min(channels.len());
-    let mut entries = Vec::with_capacity(capacity);
-    for (index, c) in (start_index..).zip(channels.into_iter().take(limit.unwrap_or(usize::MAX))) {
+    let mut entries = Vec::with_capacity(channels.len());
+    for (index, c) in (start_index..).zip(channels.iter()) {
         let rtsp_url = rewrite_rtsp_url(&c.rtsp, args.rtsp_proxy, scheme, host);
         let url = if args.udp_proxy {
             if let Some(raw_igmp) = c.igmp.as_deref() {
@@ -414,6 +513,9 @@ pub(crate) fn reload_runtime_config(
     state
         .upstream_auth
         .on_config_change(&current.effective_args, &effective_args);
+    state
+        .shared_proxy
+        .set_max_streams(effective_args.max_streams);
 
     let next_runtime = Arc::new(RuntimeConfig {
         config,
@@ -517,12 +619,14 @@ pub async fn run() -> std::io::Result<()> {
         }
     };
     debug!(
-        "Effective runtime config bind={} bind_interface={:?} workers={:?} interface={:?} \
-         proxy_only={} udp_proxy={} rtsp_proxy={} fcc_enabled={} fcc_max_redirects={} \
-         fcc_switch_extra_packets={} fcc_switch_min_unicast_ms={}",
+        "Effective runtime config bind={} bind_interface={:?} workers={:?} max_streams={} \
+         eds_url={} interface={:?} proxy_only={} udp_proxy={} rtsp_proxy={} fcc_enabled={} \
+         fcc_max_redirects={} fcc_switch_extra_packets={} fcc_switch_min_unicast_ms={}",
         effective_args.bind,
         effective_args.bind_interface,
         effective_args.workers,
+        effective_args.max_streams,
+        effective_args.eds_url,
         effective_args.interface,
         effective_args.upstream.is_none(),
         effective_args.udp_proxy,
@@ -538,12 +642,17 @@ pub async fn run() -> std::io::Result<()> {
         effective_args.bind_interface.as_deref(),
     )?;
     let workers = effective_args.workers;
+    let shutdown = CancellationToken::new();
 
-    let upstream_auth = Arc::new(UpstreamAuthManager::default());
+    let upstream_auth = Arc::new(UpstreamAuthManager::with_eds_url(
+        effective_args.eds_url.clone(),
+    ));
+    let shared_proxy =
+        SharedProxyRegistry::with_options(effective_args.max_streams, shutdown.clone());
     let state = Data::new(AppState {
         cli_args: args.clone(),
         config_path: args.config.clone(),
-        shared_proxy: SharedProxyRegistry::new(),
+        shared_proxy,
         caches: CacheStore::new(),
         upstream_auth,
         runtime: RwLock::new(Arc::new(RuntimeConfig {
@@ -555,6 +664,7 @@ pub async fn run() -> std::io::Result<()> {
     });
 
     let periodic_state = state.clone();
+    let periodic_cancel = shutdown.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(AUTH_REFRESH_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -562,7 +672,10 @@ pub async fn run() -> std::io::Result<()> {
         // the initial login, so wait for the first real six-hour deadline.
         interval.tick().await;
         loop {
-            interval.tick().await;
+            tokio::select! {
+                _ = periodic_cancel.cancelled() => return,
+                _ = interval.tick() => {}
+            }
             let args = periodic_state.runtime().effective_args.clone();
             if args.upstream.is_none() {
                 debug!("Periodic upstream authorization refresh skipped in proxy-only mode");
@@ -576,7 +689,10 @@ pub async fn run() -> std::io::Result<()> {
             let mut last_error = None;
             for (attempt, delay) in retry_delays.into_iter().enumerate() {
                 if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
+                    tokio::select! {
+                        _ = periodic_cancel.cancelled() => return,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
                 }
                 match periodic_state.upstream_auth.force_refresh(&args).await {
                     Ok(()) => {
@@ -607,6 +723,7 @@ pub async fn run() -> std::io::Result<()> {
     #[cfg(unix)]
     {
         let sighup_state = state.clone();
+        let sighup_cancel = shutdown.clone();
         tokio::spawn(async move {
             let mut sig =
                 match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
@@ -616,14 +733,23 @@ pub async fn run() -> std::io::Result<()> {
                         return;
                     }
                 };
-            while sig.recv().await.is_some() {
-                if let Err(error) = reload_runtime_config(&sighup_state) {
-                    warn!("SIGHUP reload warning: {error}");
+            loop {
+                tokio::select! {
+                    _ = sighup_cancel.cancelled() => break,
+                    received = sig.recv() => {
+                        if received.is_none() {
+                            break;
+                        }
+                        if let Err(error) = reload_runtime_config(&sighup_state) {
+                            warn!("SIGHUP reload warning: {error}");
+                        }
+                    }
                 }
             }
         });
     }
 
+    let server_state = state.clone();
     let mut server = HttpServer::new(move || {
         App::new()
             .service(xmltv)
@@ -640,10 +766,45 @@ pub async fn run() -> std::io::Result<()> {
             .service(manage_channels)
             .service(manage_channels_raw)
             .service(manage_channels_html)
-            .app_data(state.clone())
+            .app_data(server_state.clone())
     });
     if let Some(workers) = workers {
         server = server.workers(workers);
     }
-    server.listen(listener)?.run().await
+    let srv = server.disable_signals().listen(listener)?.run();
+    let srv_handle = srv.handle();
+    let shutdown_state = state.clone();
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        info!("Shutdown signal received; stopping active media streams");
+        shutdown_state.shared_proxy.shutdown().await;
+        srv_handle.stop(true).await;
+    });
+
+    let result = srv.await;
+    state.shared_proxy.shutdown().await;
+    result
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(sig) => {
+                        sig.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

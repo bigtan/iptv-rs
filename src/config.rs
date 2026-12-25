@@ -1,3 +1,4 @@
+use crate::{iptv::DEFAULT_EDS_URL, shared_proxy::DEFAULT_MAX_STREAMS};
 use anyhow::Result;
 use handlebars::Handlebars;
 use regex_lite::Regex;
@@ -19,20 +20,42 @@ pub(crate) struct Config {
     pub(crate) xmltv: XmltvConfig,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct AppConfig {
     pub(crate) user: Option<String>,
     pub(crate) passwd: Option<String>,
     pub(crate) mac: Option<String>,
     pub(crate) imei: Option<String>,
+    pub(crate) eds_url: String,
     pub(crate) bind: Option<String>,
     pub(crate) bind_interface: Option<String>,
     pub(crate) workers: Option<usize>,
+    pub(crate) max_streams: usize,
     pub(crate) address: Option<String>,
     pub(crate) interface: Option<String>,
     pub(crate) rtsp_proxy: bool,
     pub(crate) udp_proxy: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            user: None,
+            passwd: None,
+            mac: None,
+            imei: None,
+            eds_url: DEFAULT_EDS_URL.to_string(),
+            bind: None,
+            bind_interface: None,
+            workers: None,
+            max_streams: DEFAULT_MAX_STREAMS,
+            address: None,
+            interface: None,
+            rtsp_proxy: false,
+            udp_proxy: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -375,6 +398,8 @@ mod tests {
         .expect("listener fields should parse");
         assert_eq!(parsed.app.bind_interface.as_deref(), Some("br-lan"));
         assert_eq!(parsed.app.workers, Some(2));
+        assert_eq!(parsed.app.eds_url, DEFAULT_EDS_URL);
+        assert_eq!(parsed.app.max_streams, DEFAULT_MAX_STREAMS);
         assert!(parsed.app.udp_proxy);
 
         let removed = toml::from_str::<Config>(
@@ -504,6 +529,8 @@ mod tests {
             toml::from_str(&rendered).expect("OpenWrt generated TOML must match Config schema");
         assert_eq!(parsed.app.bind_interface.as_deref(), Some("br-lan"));
         assert_eq!(parsed.app.workers, Some(2));
+        assert_eq!(parsed.app.eds_url, DEFAULT_EDS_URL);
+        assert_eq!(parsed.app.max_streams, DEFAULT_MAX_STREAMS);
         assert!(parsed.app.udp_proxy);
         assert!(parsed.app.rtsp_proxy);
         compile_config(&parsed).expect("OpenWrt generated TOML rules must compile");

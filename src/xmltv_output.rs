@@ -49,6 +49,16 @@ fn push_xml_escaped(out: &mut String, input: &str) {
 }
 
 pub(crate) fn render(channels: &[Channel]) -> Result<String> {
+    render_with_names(channels, |channel| Cow::Borrowed(channel.name.as_str()))
+}
+
+pub(crate) fn render_with_names<'a, F>(
+    channels: &'a [Channel],
+    mut display_name: F,
+) -> Result<String>
+where
+    F: FnMut(&'a Channel) -> Cow<'a, str>,
+{
     let estimated_bytes = 128
         + channels
             .iter()
@@ -64,11 +74,12 @@ pub(crate) fn render(channels: &[Channel]) -> Result<String> {
     out.push_str(r#"<tv generator-info-name="iptv-proxy" source-info-name="iptv-proxy">"#);
 
     for channel in channels {
+        let name = display_name(channel);
         out.push_str(r#"<channel id=""#);
         let id_str = channel.id.to_string();
         out.push_str(&xml_escape(&id_str));
         out.push_str(r#""><display-name>"#);
-        out.push_str(&xml_escape(&channel.name));
+        out.push_str(&xml_escape(&name));
         out.push_str("</display-name></channel>");
     }
 

@@ -1,24 +1,22 @@
 use crate::{fcc::FccOptions, proxy};
 use actix_web::web::Bytes;
-use anyhow::Result;
-use futures_core::Stream;
-use futures_util::StreamExt;
-use log::{debug, warn};
+use log::debug;
 use std::{
     collections::{HashMap, VecDeque},
     fmt,
+    future::Future,
     net::SocketAddrV4,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Notify;
 use tokio::time::Instant;
-use tokio_util::bytes::BytesMut;
+use tokio_util::{bytes::BytesMut, sync::CancellationToken};
 
-const MAX_PROXY_STREAMS: usize = 64;
+pub(crate) const DEFAULT_MAX_STREAMS: usize = 64;
 const BATCH_BYTES: usize = 16 * 1024;
 const BATCH_RESERVE_SLACK: usize = 2048;
 const BUFFER_CHUNKS: usize = 128;
@@ -26,6 +24,25 @@ const MAX_BURST_CHUNKS: usize = 512;
 const PAT_LOOKBACK_CHUNKS: u64 = 64;
 const TS_PACKET_LEN: usize = 188;
 const BATCH_FLUSH: Duration = Duration::from_millis(2);
+
+fn media_runtime() -> tokio::runtime::Handle {
+    static MEDIA_RT: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
+    if let Some(rt) = MEDIA_RT.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 2))
+            .unwrap_or(1);
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .enable_all()
+            .thread_name("iptv-media")
+            .build()
+            .ok()
+    }) {
+        rt.handle().clone()
+    } else {
+        tokio::runtime::Handle::current()
+    }
+}
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct SharedUdpKey {
@@ -49,11 +66,37 @@ pub(crate) struct SharedProxyRegistry {
 }
 
 struct RegistryInner {
-    slots: Arc<Semaphore>,
+    active_streams: AtomicUsize,
+    max_streams: AtomicUsize,
+    cancel: CancellationToken,
+    active_sources: AtomicUsize,
+    all_stopped: Notify,
     hubs: Mutex<HashMap<SharedUdpKey, Arc<SharedProxyHub>>>,
 }
 
-struct SharedProxyHub {
+pub(crate) struct StreamPermit {
+    inner: Arc<RegistryInner>,
+}
+
+impl Drop for StreamPermit {
+    fn drop(&mut self) {
+        self.inner.active_streams.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct ActiveSourceGuard {
+    inner: Arc<RegistryInner>,
+}
+
+impl Drop for ActiveSourceGuard {
+    fn drop(&mut self) {
+        if self.inner.active_sources.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.inner.all_stopped.notify_waiters();
+        }
+    }
+}
+
+pub(crate) struct SharedProxyHub {
     inner: Mutex<SharedProxyInner>,
     notify: Notify,
     zero_receivers: Notify,
@@ -81,27 +124,176 @@ pub(crate) enum SharedProxyRecvError {
     Closed,
 }
 
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) enum SharedProxySubscribeError {
     Busy,
     Poisoned,
+    ShuttingDown,
+}
+
+pub(crate) struct UdpPumpContext {
+    registry: SharedProxyRegistry,
+    key: SharedUdpKey,
+    hub: Arc<SharedProxyHub>,
+    cancel: CancellationToken,
+}
+
+impl UdpPumpContext {
+    pub(crate) fn hub(&self) -> &SharedProxyHub {
+        &self.hub
+    }
+
+    pub(crate) fn cancel(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    pub(crate) fn zero_receivers(&self) -> &Notify {
+        &self.hub.zero_receivers
+    }
+
+    pub(crate) fn should_stop(&self) -> bool {
+        if self.cancel.is_cancelled() {
+            return true;
+        }
+        if self.hub.receiver_count() > 0 {
+            return false;
+        }
+        if let Ok(mut hubs) = self.registry.inner.hubs.lock() {
+            if self.hub.receiver_count() > 0 {
+                return false;
+            }
+            if hubs
+                .get(&self.key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.hub))
+            {
+                hubs.remove(&self.key);
+            }
+        }
+        true
+    }
+}
+
+pub(crate) struct UdpBatcher<'a> {
+    hub: &'a SharedProxyHub,
+    pending: BytesMut,
+    pending_since: Option<Instant>,
+}
+
+impl<'a> UdpBatcher<'a> {
+    pub(crate) fn new(hub: &'a SharedProxyHub) -> Self {
+        Self {
+            hub,
+            pending: BytesMut::with_capacity(BATCH_BYTES * 2),
+            pending_since: None,
+        }
+    }
+
+    pub(crate) fn push_slice(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if self.pending.is_empty() {
+            let min_cap = BATCH_BYTES + BATCH_RESERVE_SLACK;
+            if self.pending.capacity() < min_cap {
+                self.pending.reserve(min_cap - self.pending.capacity());
+            }
+            self.pending_since = Some(Instant::now());
+        }
+        self.pending.extend_from_slice(data);
+        if self.pending.len() >= BATCH_BYTES {
+            self.flush();
+        }
+    }
+
+    pub(crate) fn flush(&mut self) {
+        self.pending_since = None;
+        if !self.pending.is_empty() {
+            self.hub.push(self.pending.split().freeze());
+        }
+    }
+
+    pub(crate) fn flush_if_expired(&mut self, now: Instant) {
+        if self
+            .pending_since
+            .is_some_and(|started| now.saturating_duration_since(started) >= BATCH_FLUSH)
+        {
+            self.flush();
+        }
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending_since.is_some()
+    }
+
+    pub(crate) fn remaining_wait(&self, now: Instant) -> Duration {
+        batch_wait(self.pending_since, now)
+    }
 }
 
 impl SharedProxyRegistry {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::with_options(DEFAULT_MAX_STREAMS, CancellationToken::new())
+    }
+
+    pub(crate) fn with_options(max_streams: usize, cancel: CancellationToken) -> Self {
         Self {
             inner: Arc::new(RegistryInner {
-                slots: Arc::new(Semaphore::new(MAX_PROXY_STREAMS)),
+                active_streams: AtomicUsize::new(0),
+                max_streams: AtomicUsize::new(max_streams.max(1)),
+                cancel,
+                active_sources: AtomicUsize::new(0),
+                all_stopped: Notify::new(),
                 hubs: Mutex::new(HashMap::new()),
             }),
         }
     }
 
-    pub(crate) fn try_acquire(&self) -> Result<OwnedSemaphorePermit, SharedProxySubscribeError> {
+    pub(crate) fn set_max_streams(&self, max_streams: usize) {
         self.inner
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| SharedProxySubscribeError::Busy)
+            .max_streams
+            .store(max_streams.max(1), Ordering::Release);
+    }
+
+    pub(crate) fn cancel_token(&self) -> CancellationToken {
+        self.inner.cancel.clone()
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        self.inner.cancel.cancel();
+        loop {
+            let notified = self.inner.all_stopped.notified();
+            if self.inner.active_sources.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            notified.await;
+        }
+    }
+
+    pub(crate) fn try_acquire(&self) -> Result<StreamPermit, SharedProxySubscribeError> {
+        if self.inner.cancel.is_cancelled() {
+            return Err(SharedProxySubscribeError::ShuttingDown);
+        }
+        let limit = self.inner.max_streams.load(Ordering::Acquire);
+        let mut current = self.inner.active_streams.load(Ordering::Relaxed);
+        loop {
+            if current >= limit {
+                return Err(SharedProxySubscribeError::Busy);
+            }
+            match self.inner.active_streams.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Ok(StreamPermit {
+                        inner: Arc::clone(&self.inner),
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     pub(crate) fn subscribe_udp(
@@ -110,6 +302,9 @@ impl SharedProxyRegistry {
         if_name: Option<String>,
         fcc: Option<FccOptions>,
     ) -> Result<SharedProxyReceiver, SharedProxySubscribeError> {
+        if self.inner.cancel.is_cancelled() {
+            return Err(SharedProxySubscribeError::ShuttingDown);
+        }
         let key = shared_udp_key(if_name.as_deref(), addr);
         debug!(
             "Subscribe shared UDP key={} multicast={} interface={:?} fcc={:?}",
@@ -132,91 +327,42 @@ impl SharedProxyRegistry {
                 .hubs
                 .lock()
                 .map_err(|_| SharedProxySubscribeError::Poisoned)?;
+            if self.inner.cancel.is_cancelled() {
+                return Err(SharedProxySubscribeError::ShuttingDown);
+            }
             if let Some(existing) = hubs.get(&key) {
                 return Ok(existing.subscribe());
             }
             hubs.insert(key.clone(), Arc::clone(&hub));
         }
 
-        let stream = proxy::udp_source(addr, if_name, fcc, permit);
         let receiver = hub.subscribe();
-        self.spawn_source(key, hub, stream);
+        self.spawn_task(key, hub, move |ctx| {
+            proxy::run_udp_source(addr, if_name, fcc, permit, ctx)
+        });
         Ok(receiver)
     }
 
-    fn spawn_source<S>(&self, key: SharedUdpKey, hub: Arc<SharedProxyHub>, stream: S)
+    fn spawn_task<F, Fut>(&self, key: SharedUdpKey, hub: Arc<SharedProxyHub>, f: F)
     where
-        S: Stream<Item = Result<Bytes>> + Send + 'static,
+        F: FnOnce(UdpPumpContext) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
     {
+        self.inner.active_sources.fetch_add(1, Ordering::AcqRel);
+        let guard = ActiveSourceGuard {
+            inner: Arc::clone(&self.inner),
+        };
         let registry = self.clone();
-        tokio::spawn(async move {
-            let mut stream = Box::pin(stream);
-            let mut pending = BytesMut::with_capacity(BATCH_BYTES * 2);
-            let mut pending_since: Option<Instant> = None;
-            loop {
-                if hub.receiver_count() == 0 {
-                    if let Ok(mut hubs) = registry.inner.hubs.lock() {
-                        if hub.receiver_count() > 0 {
-                            continue;
-                        }
-                        if hubs.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &hub)) {
-                            hubs.remove(&key);
-                        }
-                    }
-                    flush_pending(&hub, &mut pending);
-                    hub.close();
-                    return;
-                }
-                if pending_since.is_some_and(|started| {
-                    Instant::now().saturating_duration_since(started) >= BATCH_FLUSH
-                }) {
-                    flush_pending(&hub, &mut pending);
-                    pending_since = None;
-                }
-
-                tokio::select! {
-                    _ = hub.zero_receivers.notified() => {}
-                    item = stream.next() => {
-                        match item {
-                            Some(Ok(bytes)) => {
-                                if bytes.is_empty() {
-                                    continue;
-                                }
-                                if pending.is_empty() {
-                                    let min_cap = BATCH_BYTES + BATCH_RESERVE_SLACK;
-                                    if pending.capacity() < min_cap {
-                                        pending.reserve(min_cap - pending.capacity());
-                                    }
-                                    pending_since = Some(Instant::now());
-                                }
-                                pending.extend_from_slice(bytes.as_ref());
-                                if pending.len() >= BATCH_BYTES {
-                                    flush_pending(&hub, &mut pending);
-                                    pending_since = None;
-                                }
-                            }
-                            Some(Err(error)) => {
-                                flush_pending(&hub, &mut pending);
-                                warn!("Shared proxy stream {key} ended with error: {error}");
-                                break;
-                            }
-                            None => {
-                                flush_pending(&hub, &mut pending);
-                                break;
-                            }
-                        }
-                    }
-                    _ = async {
-                        match pending_since {
-                            Some(started) => tokio::time::sleep(batch_wait(Some(started), Instant::now())).await,
-                            None => std::future::pending::<()>().await,
-                        }
-                    }, if pending_since.is_some() => {
-                        flush_pending(&hub, &mut pending);
-                        pending_since = None;
-                    }
-                }
-            }
+        let cancel = self.inner.cancel.clone();
+        let ctx = UdpPumpContext {
+            registry: registry.clone(),
+            key: key.clone(),
+            hub: Arc::clone(&hub),
+            cancel,
+        };
+        media_runtime().spawn(async move {
+            let _guard = guard;
+            f(ctx).await;
             if let Ok(mut hubs) = registry.inner.hubs.lock()
                 && hubs.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &hub))
             {
@@ -231,12 +377,6 @@ fn batch_wait(pending_since: Option<Instant>, now: Instant) -> Duration {
     pending_since
         .map(|started| BATCH_FLUSH.saturating_sub(now.saturating_duration_since(started)))
         .unwrap_or(BATCH_FLUSH)
-}
-
-fn flush_pending(hub: &SharedProxyHub, pending: &mut BytesMut) {
-    if !pending.is_empty() {
-        hub.push(pending.split().freeze());
-    }
 }
 
 fn shared_udp_key(if_name: Option<&str>, addr: SocketAddrV4) -> SharedUdpKey {
@@ -492,17 +632,23 @@ mod tests {
             .insert(key.clone(), Arc::clone(&hub));
 
         let receiver = hub.subscribe();
-        registry.spawn_source(
-            key.clone(),
-            Arc::clone(&hub),
-            futures_util::stream::pending(),
-        );
+        registry.spawn_task(key.clone(), Arc::clone(&hub), |ctx| async move {
+            loop {
+                if ctx.should_stop() {
+                    break;
+                }
+                tokio::select! {
+                    _ = ctx.cancel().cancelled() => break,
+                    _ = ctx.zero_receivers().notified() => {}
+                }
+            }
+        });
 
-        // Let the spawned task park on `tokio::select!` with an idle stream (no 2ms timer).
+        // Let the spawned task park on `tokio::select!` on the dedicated media runtime.
         tokio::task::yield_now().await;
         drop(receiver);
 
-        tokio::time::timeout(Duration::from_millis(100), async {
+        tokio::time::timeout(Duration::from_millis(200), async {
             loop {
                 if !registry.inner.hubs.lock().unwrap().contains_key(&key)
                     && hub.inner.lock().unwrap().closed
@@ -514,6 +660,48 @@ mod tests {
         })
         .await
         .expect("idle source should exit promptly when last receiver drops");
+    }
+
+    #[actix_web::test]
+    async fn shutdown_cancels_active_sources_and_blocks_new_acquires() {
+        let registry = SharedProxyRegistry::with_options(2, CancellationToken::new());
+        let p1 = registry.try_acquire().unwrap();
+        let p2 = registry.try_acquire().unwrap();
+        assert_eq!(
+            registry.try_acquire().err(),
+            Some(SharedProxySubscribeError::Busy)
+        );
+
+        // Hot-reloading max_streams expands capacity immediately without dropping p1/p2.
+        registry.set_max_streams(3);
+        let p3 = registry.try_acquire().unwrap();
+        drop((p1, p2, p3));
+
+        let addr: SocketAddrV4 = "239.1.1.10:5000".parse().unwrap();
+        let key = shared_udp_key(Some("eth0"), addr);
+        let hub = Arc::new(SharedProxyHub::new());
+        registry
+            .inner
+            .hubs
+            .lock()
+            .unwrap()
+            .insert(key.clone(), Arc::clone(&hub));
+        let mut receiver = hub.subscribe();
+        registry.spawn_task(key.clone(), Arc::clone(&hub), |ctx| async move {
+            ctx.cancel().cancelled().await;
+        });
+
+        tokio::time::timeout(Duration::from_millis(500), registry.shutdown())
+            .await
+            .expect("shutdown should cancel active sources and return promptly");
+        assert!(matches!(
+            receiver.recv().await,
+            Err(SharedProxyRecvError::Closed)
+        ));
+        assert_eq!(
+            registry.try_acquire().err(),
+            Some(SharedProxySubscribeError::ShuttingDown)
+        );
     }
 
     #[actix_web::test]

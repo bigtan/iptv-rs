@@ -7,25 +7,25 @@ use actix_web::web::Bytes;
 use anyhow::Result;
 use async_stream::stream;
 use futures_core::stream::Stream;
-use futures_util::stream::StreamExt;
 use local_ip_address::list_afinet_netifas;
 use log::{debug, error, info, warn};
 use reqwest::Url;
 use rtp_rs::RtpReader;
 use tokio::net::UdpSocket;
-use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::timeout;
 use tokio_util::bytes::BytesMut;
-use tokio_util::codec::BytesCodec;
-use tokio_util::udp::UdpFramed;
+use tokio_util::sync::CancellationToken;
 
 use crate::fcc::{
     FccOptions, TelecomResponse, build_telecom_request, build_telecom_termination, format_hex,
     is_rtcp_packet, parse_telecom_response_with_meta,
 };
 use crate::rtsp_client::{KEEPALIVE_INTERVAL, RtspClient, RtspMessage};
+use crate::shared_proxy::{StreamPermit, UdpBatcher, UdpPumpContext};
 
 const UDP_SOCKET_RECV_BUFFER: usize = 4 * 1024 * 1024;
+const UDP_DATAGRAM_BUF_LEN: usize = 8 * 1024;
+const UDP_DRAIN_BURST_PACKETS: usize = 16;
 const FCC_REQUEST_RETRY_TIMEOUT: Duration = Duration::from_millis(50);
 const FCC_MAX_REQUEST_RETRIES: usize = 2;
 const FCC_UNICAST_PENDING_TIMEOUT: Duration = Duration::from_millis(250);
@@ -530,7 +530,8 @@ impl FccHandoffState {
 pub(crate) async fn rtsp_source(
     url: String,
     if_name: Option<String>,
-    permit: OwnedSemaphorePermit,
+    permit: StreamPermit,
+    cancel: CancellationToken,
 ) -> Result<impl Stream<Item = Result<Bytes>>> {
     let parsed = Url::parse(&url)?;
     info!(
@@ -540,6 +541,9 @@ pub(crate) async fn rtsp_source(
     );
     let mut attempt = 0usize;
     let mut client = loop {
+        if cancel.is_cancelled() {
+            return Err(anyhow::anyhow!("RTSP setup cancelled during shutdown"));
+        }
         attempt += 1;
         let error = match RtspClient::connect(parsed.clone(), if_name.clone()).await {
             Ok(mut candidate) => match candidate.describe_and_setup().await {
@@ -560,7 +564,12 @@ pub(crate) async fn rtsp_source(
             "RTSP setup attempt {attempt}/3 failed with a transient error; retrying in {}s: {error}",
             delay.as_secs()
         );
-        tokio::time::sleep(delay).await;
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(anyhow::anyhow!("RTSP setup cancelled during shutdown"));
+            }
+            _ = tokio::time::sleep(delay) => {}
+        }
     };
 
     Ok(stream! {
@@ -596,7 +605,17 @@ pub(crate) async fn rtsp_source(
                 None => keepalive_wait,
             };
 
-            match timeout(wait, client.read_next_message()).await {
+            let read_res = tokio::select! {
+                _ = cancel.cancelled() => {
+                    if !pending.is_empty() {
+                        yield Ok(pending.split().freeze());
+                    }
+                    break;
+                }
+                res = timeout(wait, client.read_next_message()) => res,
+            };
+
+            match read_res {
                 Ok(Ok(RtspMessage::Interleaved { channel, payload })) => {
                     if channel % 2 != 0 {
                         continue;
@@ -629,7 +648,7 @@ pub(crate) async fn rtsp_source(
                 Err(_) => {}
             }
         }
-        error!("Connection closed");
+        debug!("RTSP stream closed");
     })
 }
 
@@ -642,459 +661,247 @@ fn is_transient_rtsp_error(error: &anyhow::Error) -> bool {
     })
 }
 
-pub(crate) fn udp_source(
+pub(crate) async fn run_udp_source(
     multi_addr: SocketAddrV4,
     if_name: Option<String>,
     fcc: Option<FccOptions>,
-    permit: OwnedSemaphorePermit,
-) -> impl Stream<Item = Result<Bytes>> {
-    stream! {
-        let _permit = permit;
-        let interface = match resolve_interface_ipv4(if_name.as_deref()) {
-            Ok(ip) => ip,
-            Err(err) => {
-                error!("failed to resolve interface: {}", err);
-                return;
-            }
-        };
-        debug!(
-            target: "iptv::proxy",
-            "udp source start multicast={} interface={} if_name={:?} fcc={:?}",
+    permit: StreamPermit,
+    ctx: UdpPumpContext,
+) {
+    let _permit = permit;
+    let interface = match resolve_interface_ipv4(if_name.as_deref()) {
+        Ok(ip) => ip,
+        Err(err) => {
+            error!("failed to resolve interface: {}", err);
+            return;
+        }
+    };
+    debug!(
+        target: "iptv::proxy",
+        "udp source start multicast={} interface={} if_name={:?} fcc={:?}",
+        multi_addr,
+        interface,
+        if_name,
+        fcc.as_ref().map(|f| f.server)
+    );
+
+    let mut batcher = UdpBatcher::new(ctx.hub());
+    let mut seq = SeqTracker::default();
+    let mut use_multicast = true;
+    let mut active_multicast_socket: Option<UdpSocket> = None;
+    let mut aborted = false;
+
+    if let Some(fcc) = fcc {
+        info!(
+            target: "iptv::fcc",
+            "starting telecom FCC bootstrap multicast={} server={} max_redirects={} switch_extra_packets={} switch_min_unicast_ms={}",
             multi_addr,
-            interface,
-            if_name,
-            fcc.as_ref().map(|f| f.server)
+            fcc.server,
+            fcc.max_redirects,
+            fcc.switch_extra_packets,
+            fcc.switch_min_unicast_ms
         );
 
-        let mut seq = SeqTracker::default();
-        let mut use_multicast = true;
-        let mut active_multicast_socket: Option<UdpSocket> = None;
+        match create_fcc_socket(interface, if_name.as_deref()) {
+            Ok(socket) => {
+                let mut server = fcc.server;
+                let mut redirects = 0usize;
+                let mut request_retries = 0usize;
+                let mut state = FccState::Requested;
+                let mut verify_server_addr = false;
+                let mut transition_multicast_socket: Option<UdpSocket> = None;
+                let mut transition_complete = false;
+                let mut mcast_buf = vec![0u8; UDP_DATAGRAM_BUF_LEN];
+                let mut pending_multicast: VecDeque<(u16, Bytes)> = VecDeque::new();
+                let mut handoff = FccHandoffState::new();
+                let mut switch_reason: Option<&'static str> = None;
 
-        if let Some(fcc) = fcc {
-            info!(
-                target: "iptv::fcc",
-                "starting telecom FCC bootstrap multicast={} server={} max_redirects={} switch_extra_packets={} switch_min_unicast_ms={}",
-                multi_addr,
-                fcc.server,
-                fcc.max_redirects,
-                fcc.switch_extra_packets,
-                fcc.switch_min_unicast_ms
-            );
+                if let Ok(local_addr) = socket.local_addr() {
+                    debug!(
+                        target: "iptv::fcc",
+                        "fcc socket bound local_addr={} multicast={}",
+                        local_addr,
+                        multi_addr
+                    );
+                }
 
-            match create_fcc_socket(interface, if_name.as_deref()) {
-                Ok(socket) => {
-                    let mut server = fcc.server;
-                    let mut redirects = 0usize;
-                    let mut request_retries = 0usize;
-                    let mut state = FccState::Requested;
-                    let mut verify_server_addr = false;
-                    let mut transition_multicast_socket: Option<UdpSocket> = None;
-                    let mut transition_complete = false;
-                    let mut mcast_buf = vec![0u8; 64 * 1024];
-                    let mut pending_multicast: VecDeque<(u16, Bytes)> = VecDeque::new();
-                    let mut handoff = FccHandoffState::new();
-                    let mut switch_reason: Option<&'static str> = None;
+                if let Err(err) = send_fcc_request(&socket, multi_addr, server, 1).await {
+                    warn!(target: "iptv::fcc", "failed to send FCC request, fallback to multicast: {}", err);
+                } else {
+                    use_multicast = false;
+                    let mut buf = vec![0u8; UDP_DATAGRAM_BUF_LEN];
+                    loop {
+                        if ctx.should_stop() {
+                            aborted = true;
+                            break;
+                        }
+                        batcher.flush_if_expired(tokio::time::Instant::now());
 
-                    if let Ok(local_addr) = socket.local_addr() {
-                        debug!(
-                            target: "iptv::fcc",
-                            "fcc socket bound local_addr={} multicast={}",
-                            local_addr,
-                            multi_addr
-                        );
-                    }
-
-                    if let Err(err) = send_fcc_request(&socket, multi_addr, server, 1).await {
-                        warn!(target: "iptv::fcc", "failed to send FCC request, fallback to multicast: {}", err);
-                    } else {
-                        use_multicast = false;
-                        let mut buf = vec![0u8; 64 * 1024];
-                        loop {
-                            let wait = match state {
-                                FccState::Requested => FCC_REQUEST_RETRY_TIMEOUT,
-                                FccState::UnicastPending => FCC_UNICAST_PENDING_TIMEOUT,
-                                FccState::UnicastActive => {
-                                    if !pending_multicast.is_empty() {
-                                        FCC_ARMED_POLL_INTERVAL
-                                    } else {
-                                        FCC_UNICAST_IDLE_TIMEOUT
-                                    }
+                        let wait = match state {
+                            FccState::Requested => FCC_REQUEST_RETRY_TIMEOUT,
+                            FccState::UnicastPending => FCC_UNICAST_PENDING_TIMEOUT,
+                            FccState::UnicastActive => {
+                                if !pending_multicast.is_empty() {
+                                    FCC_ARMED_POLL_INTERVAL
+                                } else {
+                                    FCC_UNICAST_IDLE_TIMEOUT
                                 }
-                            };
-                            let event = if let Some(mcast_socket) = transition_multicast_socket.as_ref() {
-                                tokio::select! {
-                                    recv = timeout(wait, socket.recv_from(&mut buf)) => {
-                                        match recv {
-                                            Ok(recv) => FccEvent::FccPacket(recv),
-                                            Err(_) => FccEvent::FccTimeout,
-                                        }
-                                    }
-                                    recv = mcast_socket.recv_from(&mut mcast_buf) => FccEvent::MulticastPacket(recv),
-                                }
-                            } else {
-                                let recv = timeout(wait, socket.recv_from(&mut buf)).await;
-                                match recv {
-                                    Ok(recv) => FccEvent::FccPacket(recv),
-                                    Err(_) => FccEvent::FccTimeout,
-                                }
-                            };
-
-                            let (size, peer, packet, is_multicast_event) = match event {
-                                FccEvent::FccTimeout => {
-                                    if state == FccState::Requested && request_retries < FCC_MAX_REQUEST_RETRIES {
-                                        request_retries += 1;
-                                        let attempt = request_retries + 1;
-                                        match send_fcc_request(&socket, multi_addr, server, attempt).await {
-                                            Ok(()) => {
-                                                debug!(
-                                                    target: "iptv::fcc",
-                                                    "retrying FCC request attempt={}/{} multicast={} server={}",
-                                                    attempt,
-                                                    FCC_MAX_REQUEST_RETRIES + 1,
-                                                    multi_addr,
-                                                    server
-                                                );
-                                                continue;
-                                            }
-                                            Err(err) => {
-                                                warn!(
-                                                    target: "iptv::fcc",
-                                                    "FCC request retry failed for {}: {}, fallback to multicast",
-                                                    server,
-                                                    err
-                                                );
-                                                break;
-                                            }
-                                        }
-                                    }
-
-                                    // Both sockets idle. If a switchover is armed, hand off
-                                    // through the unified flush below (do NOT take the socket
-                                    // without flushing — that would strand pending multicast
-                                    // and freeze the picture).
-                                    if let Some(reason) = fcc_switch_reason(
-                                        seq.current(),
-                                        handoff.first_mcast_seq,
-                                        handoff.switch_armed_at,
-                                        handoff.unicast_started_at,
-                                        handoff.last_unicast_at,
-                                        pending_multicast.len(),
-                                        fcc.switch_min_unicast_ms,
-                                    ) {
-                                        switch_reason = Some(reason);
-                                        transition_complete = true;
-                                        break;
-                                    }
-
-                                    handoff
-                                        .maybe_send_termination(&socket, multi_addr, server, &fcc)
-                                        .await;
-
-                                    info!(
-                                        target: "iptv::fcc",
-                                        "fcc timeout state={:?} multicast={} server={}, fallback to multicast",
-                                        state,
-                                        multi_addr,
-                                        server
-                                    );
-                                    break;
-                                }
-                                FccEvent::FccPacket(Ok((size, peer))) => (size, peer, &buf[..size], false),
-                                FccEvent::FccPacket(Err(_)) => {
-                                    warn!(target: "iptv::fcc", "fcc recv error, fallback to multicast");
-                                    break;
-                                }
-                                FccEvent::MulticastPacket(Ok((size, peer))) => (size, peer, &mcast_buf[..size], true),
-                                FccEvent::MulticastPacket(Err(err)) => {
-                                    warn!(target: "iptv::fcc", "multicast recv error during transition: {}", err);
-                                    continue;
-                                }
-                            };
-
-                            if is_multicast_event {
-                                let SocketAddr::V4(peer_v4) = peer else {
-                                    continue;
-                                };
-                                if let Some((next, range)) = parse_mpegts_rtp(packet) {
-                                    if handoff.first_mcast_seq.is_none() {
-                                        handoff.first_mcast_seq = Some(next);
-                                    }
-                                    handoff.last_mcast_seq = Some(next);
-                                    if handoff.switch_armed_at.is_none() {
-                                        handoff.switch_armed_at = Some(tokio::time::Instant::now());
-                                    }
-                                    pending_multicast
-                                        .push_back((next, Bytes::copy_from_slice(&packet[range])));
-
-                                    // Multicast packets keep arriving every few ms, so this is
-                                    // where immediate overlap, buffer_cap, and time-based
-                                    // stall/deadline fallbacks fire promptly.
-                                    if let Some(reason) = fcc_switch_reason(
-                                        seq.current(),
-                                        handoff.first_mcast_seq,
-                                        handoff.switch_armed_at,
-                                        handoff.unicast_started_at,
-                                        handoff.last_unicast_at,
-                                        pending_multicast.len(),
-                                        fcc.switch_min_unicast_ms,
-                                    ) {
-                                        switch_reason = Some(reason);
-                                        debug!(
-                                            target: "iptv::fcc",
-                                            "arming handoff from multicast side multicast={} reason={} current_seq={:?} first_mcast_seq={:?} buffered={} peer={}",
-                                            multi_addr,
-                                            reason,
-                                            seq.current(),
-                                            handoff.first_mcast_seq,
-                                            pending_multicast.len(),
-                                            peer_v4
-                                        );
-                                        transition_complete = true;
-                                        break;
-                                    }
-
-                                    handoff
-                                        .maybe_send_termination(&socket, multi_addr, server, &fcc)
-                                        .await;
-                                }
-                                continue;
                             }
-
-                            if is_rtcp_packet(packet) {
-                                let SocketAddr::V4(peer_v4) = peer else {
-                                    debug!(target: "iptv::fcc", "ignoring non-IPv4 FCC control packet from {peer}");
-                                    continue;
-                                };
-                                debug!(
-                                    target: "iptv::fcc",
-                                    "received FCC control packet bytes={} peer={} state={:?}",
-                                    size,
-                                    peer_v4,
-                                    state
-                                );
-                                if should_ignore_fcc_peer(verify_server_addr, peer_v4, server) {
-                                    debug!(
-                                        target: "iptv::fcc",
-                                        "ignoring FCC RTCP from stale server peer={} expected_server={}",
-                                        peer_v4,
-                                        server
-                                    );
-                                    continue;
+                        };
+                        let event = if let Some(mcast_socket) = transition_multicast_socket.as_ref()
+                        {
+                            tokio::select! {
+                                _ = ctx.cancel().cancelled() => {
+                                    aborted = true;
+                                    break;
                                 }
-                                debug!(
-                                    target: "iptv::fcc",
-                                    "received FCC RTCP bytes=[{}] peer={}",
-                                    format_hex(packet),
-                                    peer_v4
-                                );
-                                match parse_telecom_response_with_meta(packet, server) {
-                                    Ok((TelecomResponse::Ignore, meta)) => {
-                                        debug!(
-                                            target: "iptv::fcc",
-                                            "parsed FCC control meta fmt={} result={:?} action={:?} signal_port={:?} media_port={:?} server_ip={:?}",
-                                            meta.fmt,
-                                            meta.result_code,
-                                            meta.action_type,
-                                            meta.signal_port,
-                                            meta.media_port,
-                                            meta.server_ip
-                                        );
-                                        debug!(target: "iptv::fcc", "ignored FCC control packet from {}", peer_v4);
-                                    }
-                                    Ok((TelecomResponse::JoinMulticast, meta)) => {
-                                        debug!(
-                                            target: "iptv::fcc",
-                                            "parsed FCC control meta fmt={} result={:?} action={:?} signal_port={:?} media_port={:?} server_ip={:?}",
-                                            meta.fmt,
-                                            meta.result_code,
-                                            meta.action_type,
-                                            meta.signal_port,
-                                            meta.media_port,
-                                            meta.server_ip
-                                        );
-                                        info!(
-                                            target: "iptv::fcc",
-                                            "FCC server requested multicast or returned non-success, fallback to multicast"
-                                        );
+                                _ = ctx.zero_receivers().notified() => {
+                                    if ctx.should_stop() {
+                                        aborted = true;
                                         break;
                                     }
-                                    Ok((TelecomResponse::Sync, meta)) => {
-                                        debug!(
-                                            target: "iptv::fcc",
-                                            "parsed FCC control meta fmt={} result={:?} action={:?} signal_port={:?} media_port={:?} server_ip={:?}",
-                                            meta.fmt,
-                                            meta.result_code,
-                                            meta.action_type,
-                                            meta.signal_port,
-                                            meta.media_port,
-                                            meta.server_ip
-                                        );
-                                        if transition_multicast_socket.is_none() {
-                                            info!(
-                                                target: "iptv::fcc",
-                                                "FCC sync notification received, joining multicast for smooth switchover"
-                                            );
-                                            match join_multicast_socket(multi_addr, interface, if_name.as_deref()) {
-                                                Ok(mcast_socket) => {
-                                                    info!(
-                                                        target: "iptv::fcc",
-                                                        "joined multicast during FCC transition multicast={} interface={} if_name={:?}",
-                                                        multi_addr,
-                                                        interface,
-                                                        if_name
-                                                    );
-                                                    transition_multicast_socket = Some(mcast_socket);
-                                                }
-                                                Err(err) => {
-                                                    warn!(
-                                                        target: "iptv::fcc",
-                                                        "failed to join multicast during FCC transition: {}, falling back later",
-                                                        err
-                                                    );
-                                                    break;
-                                                }
-                                            }
-                                        } else {
-                                            debug!(
-                                                target: "iptv::fcc",
-                                                "ignoring duplicate FCC sync notification after multicast transition is already armed"
-                                            );
-                                        }
-                                        continue;
+                                    continue;
+                                }
+                                _ = async {
+                                    tokio::time::sleep(batcher.remaining_wait(tokio::time::Instant::now())).await;
+                                }, if batcher.has_pending() => {
+                                    batcher.flush();
+                                    continue;
+                                }
+                                recv = timeout(wait, socket.recv_from(&mut buf)) => {
+                                    match recv {
+                                        Ok(recv) => FccEvent::FccPacket(recv),
+                                        Err(_) => FccEvent::FccTimeout,
                                     }
-                                    Ok((TelecomResponse::AwaitUnicast { server: next_server, media_port }, meta)) => {
-                                        debug!(
-                                            target: "iptv::fcc",
-                                            "parsed FCC control meta fmt={} result={:?} action={:?} signal_port={:?} media_port={:?} server_ip={:?}",
-                                            meta.fmt,
-                                            meta.result_code,
-                                            meta.action_type,
-                                            meta.signal_port,
-                                            meta.media_port,
-                                            meta.server_ip
-                                        );
-                                        debug!(
-                                            target: "iptv::fcc",
-                                            "fcc accepted request server={} media_port={:?}",
-                                            next_server,
-                                            media_port
-                                        );
-                                        if next_server != server {
+                                }
+                                recv = mcast_socket.recv_from(&mut mcast_buf) => FccEvent::MulticastPacket(recv),
+                            }
+                        } else {
+                            tokio::select! {
+                                _ = ctx.cancel().cancelled() => {
+                                    aborted = true;
+                                    break;
+                                }
+                                _ = ctx.zero_receivers().notified() => {
+                                    if ctx.should_stop() {
+                                        aborted = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                _ = async {
+                                    tokio::time::sleep(batcher.remaining_wait(tokio::time::Instant::now())).await;
+                                }, if batcher.has_pending() => {
+                                    batcher.flush();
+                                    continue;
+                                }
+                                recv = timeout(wait, socket.recv_from(&mut buf)) => {
+                                    match recv {
+                                        Ok(recv) => FccEvent::FccPacket(recv),
+                                        Err(_) => FccEvent::FccTimeout,
+                                    }
+                                }
+                            }
+                        };
+
+                        let (size, peer, packet, is_multicast_event) = match event {
+                            FccEvent::FccTimeout => {
+                                if state == FccState::Requested
+                                    && request_retries < FCC_MAX_REQUEST_RETRIES
+                                {
+                                    request_retries += 1;
+                                    let attempt = request_retries + 1;
+                                    match send_fcc_request(&socket, multi_addr, server, attempt)
+                                        .await
+                                    {
+                                        Ok(()) => {
                                             debug!(
                                                 target: "iptv::fcc",
-                                                "fcc signal server updated {} -> {}",
+                                                "retrying FCC request attempt={}/{} multicast={} server={}",
+                                                attempt,
+                                                FCC_MAX_REQUEST_RETRIES + 1,
+                                                multi_addr,
+                                                server
+                                            );
+                                            continue;
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                target: "iptv::fcc",
+                                                "FCC request retry failed for {}: {}, fallback to multicast",
                                                 server,
-                                                next_server
+                                                err
                                             );
-                                            server = next_server;
-                                            verify_server_addr = true;
-                                            let _ = socket.send_to(&[], server).await;
+                                            break;
                                         }
-                                        if let Some(media_port) = media_port {
-                                            let media_addr = SocketAddrV4::new(*server.ip(), media_port);
-                                            debug!(
-                                                target: "iptv::fcc",
-                                                "probing telecom FCC media port {}",
-                                                media_addr
-                                            );
-                                            let _ = socket.send_to(&[], media_addr).await;
-                                        }
-                                        if state != FccState::UnicastActive {
-                                            state = FccState::UnicastPending;
-                                        } else {
-                                            debug!(
-                                                target: "iptv::fcc",
-                                                "ignoring duplicate FCC accept while unicast is already active"
-                                            );
-                                        }
-                                    }
-                                    Ok((TelecomResponse::Redirect { server: next_server }, meta)) => {
-                                        debug!(
-                                            target: "iptv::fcc",
-                                            "parsed FCC control meta fmt={} result={:?} action={:?} signal_port={:?} media_port={:?} server_ip={:?}",
-                                            meta.fmt,
-                                            meta.result_code,
-                                            meta.action_type,
-                                            meta.signal_port,
-                                            meta.media_port,
-                                            meta.server_ip
-                                        );
-                                        match evaluate_fcc_redirect(
-                                            server,
-                                            next_server,
-                                            &mut redirects,
-                                            fcc.max_redirects,
-                                        ) {
-                                            RedirectDecision::IgnoreDuplicate => {
-                                                debug!(
-                                                    target: "iptv::fcc",
-                                                    "ignoring duplicate FCC redirect to current server {}",
-                                                    server
-                                                );
-                                                continue;
-                                            }
-                                            RedirectDecision::LimitExceeded => {
-                                                warn!(
-                                                    target: "iptv::fcc",
-                                                    "fcc redirect limit exceeded redirects={} max_redirects={}, fallback to multicast",
-                                                    redirects,
-                                                    fcc.max_redirects
-                                                );
-                                                break;
-                                            }
-                                            RedirectDecision::Follow(target_server) => {
-                                                info!(
-                                                    target: "iptv::fcc",
-                                                    "fcc redirect {} -> {} attempt={}",
-                                                    server,
-                                                    target_server,
-                                                    redirects
-                                                );
-                                                server = target_server;
-                                                verify_server_addr = true;
-                                                request_retries = 0;
-                                                state = FccState::Requested;
-                                                if let Err(err) =
-                                                    send_fcc_request(&socket, multi_addr, server, 1).await
-                                                {
-                                                    warn!(
-                                                        target: "iptv::fcc",
-                                                        "fcc redirect retry failed for server={}: {}, fallback to multicast",
-                                                        server,
-                                                        err
-                                                    );
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(err) => {
-                                        warn!(target: "iptv::fcc", "invalid FCC response from {}: {}", peer_v4, err);
                                     }
                                 }
+
+                                // Both sockets idle. If a switchover is armed, hand off
+                                // through the unified flush below (do NOT take the socket
+                                // without flushing — that would strand pending multicast
+                                // and freeze the picture).
+                                if let Some(reason) = fcc_switch_reason(
+                                    seq.current(),
+                                    handoff.first_mcast_seq,
+                                    handoff.switch_armed_at,
+                                    handoff.unicast_started_at,
+                                    handoff.last_unicast_at,
+                                    pending_multicast.len(),
+                                    fcc.switch_min_unicast_ms,
+                                ) {
+                                    switch_reason = Some(reason);
+                                    transition_complete = true;
+                                    break;
+                                }
+
+                                handoff
+                                    .maybe_send_termination(&socket, multi_addr, server, &fcc)
+                                    .await;
+
+                                info!(
+                                    target: "iptv::fcc",
+                                    "fcc timeout state={:?} multicast={} server={}, fallback to multicast",
+                                    state,
+                                    multi_addr,
+                                    server
+                                );
+                                break;
+                            }
+                            FccEvent::FccPacket(Ok((size, peer))) => {
+                                (size, peer, &buf[..size], false)
+                            }
+                            FccEvent::FccPacket(Err(_)) => {
+                                warn!(target: "iptv::fcc", "fcc recv error, fallback to multicast");
+                                break;
+                            }
+                            FccEvent::MulticastPacket(Ok((size, peer))) => {
+                                (size, peer, &mcast_buf[..size], true)
+                            }
+                            FccEvent::MulticastPacket(Err(err)) => {
+                                warn!(target: "iptv::fcc", "multicast recv error during transition: {}", err);
                                 continue;
                             }
+                        };
 
+                        if is_multicast_event {
+                            let SocketAddr::V4(peer_v4) = peer else {
+                                continue;
+                            };
                             if let Some((next, range)) = parse_mpegts_rtp(packet) {
-                                let now = tokio::time::Instant::now();
-                                if seq.accept(next) {
-                                    if state != FccState::UnicastActive {
-                                        info!(
-                                            target: "iptv::fcc",
-                                            "fcc unicast stream started multicast={} server={} first_seq={}",
-                                            multi_addr,
-                                            server,
-                                            next
-                                        );
-                                        handoff.unicast_started_at = Some(now);
-                                    }
-                                    state = FccState::UnicastActive;
-                                    handoff.last_unicast_at = Some(now);
-                                    yield Ok(Bytes::copy_from_slice(&packet[range]));
+                                if handoff.first_mcast_seq.is_none() {
+                                    handoff.first_mcast_seq = Some(next);
                                 }
+                                handoff.last_mcast_seq = Some(next);
+                                if handoff.switch_armed_at.is_none() {
+                                    handoff.switch_armed_at = Some(tokio::time::Instant::now());
+                                }
+                                pending_multicast
+                                    .push_back((next, Bytes::copy_from_slice(&packet[range])));
 
-                                // Seamless point: once multicast has arrived and unicast
-                                // reaches the head of buffered multicast, hand off immediately.
+                                // Multicast packets keep arriving every few ms, so this is
+                                // where immediate overlap, buffer_cap, and time-based
+                                // stall/deadline fallbacks fire promptly.
                                 if let Some(reason) = fcc_switch_reason(
                                     seq.current(),
                                     handoff.first_mcast_seq,
@@ -1107,12 +914,13 @@ pub(crate) fn udp_source(
                                     switch_reason = Some(reason);
                                     debug!(
                                         target: "iptv::fcc",
-                                        "arming handoff from unicast side multicast={} reason={} current_seq={:?} first_mcast_seq={:?} buffered={}",
+                                        "arming handoff from multicast side multicast={} reason={} current_seq={:?} first_mcast_seq={:?} buffered={} peer={}",
                                         multi_addr,
                                         reason,
                                         seq.current(),
                                         handoff.first_mcast_seq,
-                                        pending_multicast.len()
+                                        pending_multicast.len(),
+                                        peer_v4
                                     );
                                     transition_complete = true;
                                     break;
@@ -1121,140 +929,479 @@ pub(crate) fn udp_source(
                                 handoff
                                     .maybe_send_termination(&socket, multi_addr, server, &fcc)
                                     .await;
+                            }
+                            continue;
+                        }
+
+                        if is_rtcp_packet(packet) {
+                            let SocketAddr::V4(peer_v4) = peer else {
+                                debug!(target: "iptv::fcc", "ignoring non-IPv4 FCC control packet from {peer}");
+                                continue;
+                            };
+                            debug!(
+                                target: "iptv::fcc",
+                                "received FCC control packet bytes={} peer={} state={:?}",
+                                size,
+                                peer_v4,
+                                state
+                            );
+                            if should_ignore_fcc_peer(verify_server_addr, peer_v4, server) {
+                                debug!(
+                                    target: "iptv::fcc",
+                                    "ignoring FCC RTCP from stale server peer={} expected_server={}",
+                                    peer_v4,
+                                    server
+                                );
                                 continue;
                             }
-
                             debug!(
                                 target: "iptv::fcc",
-                                "ignored non-RTCP/non-RTP FCC packet bytes={} peer={}",
-                                size,
-                                peer
+                                "received FCC RTCP bytes=[{}] peer={}",
+                                format_hex(packet),
+                                peer_v4
                             );
-                        }
-
-                        if !handoff.termination_sent
-                            && let Err(err) = send_fcc_termination(&socket, multi_addr, server, 0).await
-                        {
-                            debug!(
-                                target: "iptv::fcc",
-                                "failed to send FCC termination to {}: {}",
-                                server,
-                                err
-                            );
-                        }
-
-                        if transition_complete {
-                            // Unified flush for EVERY switch path: deliver the buffered
-                            // multicast deduped against what unicast already sent, which
-                            // advances `seq` to the live edge so the subsequent live read
-                            // stays contiguous. (`bridge_missing` > 0 means the kernel
-                            // dropped packets mid-bridge => a brief glitch.)
-                            let buffered = pending_multicast.len();
-                            let pre_unicast_seq = seq.current();
-                            let first_pending = pending_multicast.front().map(|(s, _)| *s);
-                            let last_pending = pending_multicast.back().map(|(s, _)| *s);
-                            let handoff_gap = compute_handoff_gap(first_pending, pre_unicast_seq);
-                            let mut delivered = 0usize;
-                            let mut prev: Option<u16> = None;
-                            let mut bridge_gaps = 0usize;
-                            let mut bridge_missing = 0u32;
-                            while let Some((pending_seq, payload)) = pending_multicast.pop_front() {
-                                if let Some(p) = prev {
-                                    let step = pending_seq.wrapping_sub(p);
-                                    if step > 1 && step < 0x8000 {
-                                        bridge_gaps += 1;
-                                        bridge_missing += u32::from(step - 1);
+                            match parse_telecom_response_with_meta(packet, server) {
+                                Ok((TelecomResponse::Ignore, meta)) => {
+                                    debug!(
+                                        target: "iptv::fcc",
+                                        "parsed FCC control meta fmt={} result={:?} action={:?} signal_port={:?} media_port={:?} server_ip={:?}",
+                                        meta.fmt,
+                                        meta.result_code,
+                                        meta.action_type,
+                                        meta.signal_port,
+                                        meta.media_port,
+                                        meta.server_ip
+                                    );
+                                    debug!(target: "iptv::fcc", "ignored FCC control packet from {}", peer_v4);
+                                }
+                                Ok((TelecomResponse::JoinMulticast, meta)) => {
+                                    debug!(
+                                        target: "iptv::fcc",
+                                        "parsed FCC control meta fmt={} result={:?} action={:?} signal_port={:?} media_port={:?} server_ip={:?}",
+                                        meta.fmt,
+                                        meta.result_code,
+                                        meta.action_type,
+                                        meta.signal_port,
+                                        meta.media_port,
+                                        meta.server_ip
+                                    );
+                                    info!(
+                                        target: "iptv::fcc",
+                                        "FCC server requested multicast or returned non-success, fallback to multicast"
+                                    );
+                                    break;
+                                }
+                                Ok((TelecomResponse::Sync, meta)) => {
+                                    debug!(
+                                        target: "iptv::fcc",
+                                        "parsed FCC control meta fmt={} result={:?} action={:?} signal_port={:?} media_port={:?} server_ip={:?}",
+                                        meta.fmt,
+                                        meta.result_code,
+                                        meta.action_type,
+                                        meta.signal_port,
+                                        meta.media_port,
+                                        meta.server_ip
+                                    );
+                                    if transition_multicast_socket.is_none() {
+                                        info!(
+                                            target: "iptv::fcc",
+                                            "FCC sync notification received, joining multicast for smooth switchover"
+                                        );
+                                        match join_multicast_socket(
+                                            multi_addr,
+                                            interface,
+                                            if_name.as_deref(),
+                                        ) {
+                                            Ok(mcast_socket) => {
+                                                info!(
+                                                    target: "iptv::fcc",
+                                                    "joined multicast during FCC transition multicast={} interface={} if_name={:?}",
+                                                    multi_addr,
+                                                    interface,
+                                                    if_name
+                                                );
+                                                transition_multicast_socket = Some(mcast_socket);
+                                            }
+                                            Err(err) => {
+                                                warn!(
+                                                    target: "iptv::fcc",
+                                                    "failed to join multicast during FCC transition: {}, falling back later",
+                                                    err
+                                                );
+                                                break;
+                                            }
+                                        }
+                                    } else {
+                                        debug!(
+                                            target: "iptv::fcc",
+                                            "ignoring duplicate FCC sync notification after multicast transition is already armed"
+                                        );
+                                    }
+                                    continue;
+                                }
+                                Ok((
+                                    TelecomResponse::AwaitUnicast {
+                                        server: next_server,
+                                        media_port,
+                                    },
+                                    meta,
+                                )) => {
+                                    debug!(
+                                        target: "iptv::fcc",
+                                        "parsed FCC control meta fmt={} result={:?} action={:?} signal_port={:?} media_port={:?} server_ip={:?}",
+                                        meta.fmt,
+                                        meta.result_code,
+                                        meta.action_type,
+                                        meta.signal_port,
+                                        meta.media_port,
+                                        meta.server_ip
+                                    );
+                                    debug!(
+                                        target: "iptv::fcc",
+                                        "fcc accepted request server={} media_port={:?}",
+                                        next_server,
+                                        media_port
+                                    );
+                                    if next_server != server {
+                                        debug!(
+                                            target: "iptv::fcc",
+                                            "fcc signal server updated {} -> {}",
+                                            server,
+                                            next_server
+                                        );
+                                        server = next_server;
+                                        verify_server_addr = true;
+                                        let _ = socket.send_to(&[], server).await;
+                                    }
+                                    if let Some(media_port) = media_port {
+                                        let media_addr =
+                                            SocketAddrV4::new(*server.ip(), media_port);
+                                        debug!(
+                                            target: "iptv::fcc",
+                                            "probing telecom FCC media port {}",
+                                            media_addr
+                                        );
+                                        let _ = socket.send_to(&[], media_addr).await;
+                                    }
+                                    if state != FccState::UnicastActive {
+                                        state = FccState::UnicastPending;
+                                    } else {
+                                        debug!(
+                                            target: "iptv::fcc",
+                                            "ignoring duplicate FCC accept while unicast is already active"
+                                        );
                                     }
                                 }
-                                prev = Some(pending_seq);
-                                if seq.accept(pending_seq) {
-                                    delivered += 1;
-                                    yield Ok(payload);
+                                Ok((
+                                    TelecomResponse::Redirect {
+                                        server: next_server,
+                                    },
+                                    meta,
+                                )) => {
+                                    debug!(
+                                        target: "iptv::fcc",
+                                        "parsed FCC control meta fmt={} result={:?} action={:?} signal_port={:?} media_port={:?} server_ip={:?}",
+                                        meta.fmt,
+                                        meta.result_code,
+                                        meta.action_type,
+                                        meta.signal_port,
+                                        meta.media_port,
+                                        meta.server_ip
+                                    );
+                                    match evaluate_fcc_redirect(
+                                        server,
+                                        next_server,
+                                        &mut redirects,
+                                        fcc.max_redirects,
+                                    ) {
+                                        RedirectDecision::IgnoreDuplicate => {
+                                            debug!(
+                                                target: "iptv::fcc",
+                                                "ignoring duplicate FCC redirect to current server {}",
+                                                server
+                                            );
+                                            continue;
+                                        }
+                                        RedirectDecision::LimitExceeded => {
+                                            warn!(
+                                                target: "iptv::fcc",
+                                                "fcc redirect limit exceeded redirects={} max_redirects={}, fallback to multicast",
+                                                redirects,
+                                                fcc.max_redirects
+                                            );
+                                            break;
+                                        }
+                                        RedirectDecision::Follow(target_server) => {
+                                            info!(
+                                                target: "iptv::fcc",
+                                                "fcc redirect {} -> {} attempt={}",
+                                                server,
+                                                target_server,
+                                                redirects
+                                            );
+                                            server = target_server;
+                                            verify_server_addr = true;
+                                            request_retries = 0;
+                                            state = FccState::Requested;
+                                            if let Err(err) =
+                                                send_fcc_request(&socket, multi_addr, server, 1)
+                                                    .await
+                                            {
+                                                warn!(
+                                                    target: "iptv::fcc",
+                                                    "fcc redirect retry failed for server={}: {}, fallback to multicast",
+                                                    server,
+                                                    err
+                                                );
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!(target: "iptv::fcc", "invalid FCC response from {}: {}", peer_v4, err);
                                 }
                             }
-                            info!(
-                                target: "iptv::fcc",
-                                "FCC handoff flush multicast={} reason={} pre_unicast_seq={:?} current_seq={:?} first_mcast_seq={:?} handoff_gap={:?} buffered={} delivered={} first={:?} last={:?} bridge_gaps={} bridge_missing={}",
-                                multi_addr,
-                                switch_reason.unwrap_or("?"),
-                                pre_unicast_seq,
+                            continue;
+                        }
+
+                        if let Some((next, range)) = parse_mpegts_rtp(packet) {
+                            let now = tokio::time::Instant::now();
+                            if seq.accept(next) {
+                                if state != FccState::UnicastActive {
+                                    info!(
+                                        target: "iptv::fcc",
+                                        "fcc unicast stream started multicast={} server={} first_seq={}",
+                                        multi_addr,
+                                        server,
+                                        next
+                                    );
+                                    handoff.unicast_started_at = Some(now);
+                                }
+                                state = FccState::UnicastActive;
+                                handoff.last_unicast_at = Some(now);
+                                batcher.push_slice(&packet[range]);
+                            }
+
+                            // Seamless point: once multicast has arrived and unicast
+                            // reaches the head of buffered multicast, hand off immediately.
+                            if let Some(reason) = fcc_switch_reason(
                                 seq.current(),
                                 handoff.first_mcast_seq,
-                                handoff_gap,
-                                buffered,
-                                delivered,
-                                first_pending,
-                                last_pending,
-                                bridge_gaps,
-                                bridge_missing
-                            );
-                            active_multicast_socket = transition_multicast_socket.take();
+                                handoff.switch_armed_at,
+                                handoff.unicast_started_at,
+                                handoff.last_unicast_at,
+                                pending_multicast.len(),
+                                fcc.switch_min_unicast_ms,
+                            ) {
+                                switch_reason = Some(reason);
+                                debug!(
+                                    target: "iptv::fcc",
+                                    "arming handoff from unicast side multicast={} reason={} current_seq={:?} first_mcast_seq={:?} buffered={}",
+                                    multi_addr,
+                                    reason,
+                                    seq.current(),
+                                    handoff.first_mcast_seq,
+                                    pending_multicast.len()
+                                );
+                                transition_complete = true;
+                                break;
+                            }
+
+                            handoff
+                                .maybe_send_termination(&socket, multi_addr, server, &fcc)
+                                .await;
+                            continue;
                         }
+
+                        debug!(
+                            target: "iptv::fcc",
+                            "ignored non-RTCP/non-RTP FCC packet bytes={} peer={}",
+                            size,
+                            peer
+                        );
                     }
-                }
-                Err(err) => {
-                    warn!(target: "iptv::fcc", "failed to create FCC socket, fallback to multicast: {}", err);
+
+                    if !handoff.termination_sent
+                        && let Err(err) = send_fcc_termination(&socket, multi_addr, server, 0).await
+                    {
+                        debug!(
+                            target: "iptv::fcc",
+                            "failed to send FCC termination to {}: {}",
+                            server,
+                            err
+                        );
+                    }
+
+                    if aborted {
+                        batcher.flush();
+                        if let Some(mcast_sock) = transition_multicast_socket.take() {
+                            leave_multicast_socket(
+                                &mcast_sock,
+                                multi_addr,
+                                interface,
+                                if_name.as_deref(),
+                            );
+                        }
+                        debug!("UDP stream closed during FCC bootstrap for {}", multi_addr);
+                        return;
+                    }
+
+                    if transition_complete {
+                        // Unified flush for EVERY switch path: deliver the buffered
+                        // multicast deduped against what unicast already sent, which
+                        // advances `seq` to the live edge so the subsequent live read
+                        // stays contiguous. (`bridge_missing` > 0 means the kernel
+                        // dropped packets mid-bridge => a brief glitch.)
+                        let buffered = pending_multicast.len();
+                        let pre_unicast_seq = seq.current();
+                        let first_pending = pending_multicast.front().map(|(s, _)| *s);
+                        let last_pending = pending_multicast.back().map(|(s, _)| *s);
+                        let handoff_gap = compute_handoff_gap(first_pending, pre_unicast_seq);
+                        let mut delivered = 0usize;
+                        let mut prev: Option<u16> = None;
+                        let mut bridge_gaps = 0usize;
+                        let mut bridge_missing = 0u32;
+                        while let Some((pending_seq, payload)) = pending_multicast.pop_front() {
+                            if let Some(p) = prev {
+                                let step = pending_seq.wrapping_sub(p);
+                                if step > 1 && step < 0x8000 {
+                                    bridge_gaps += 1;
+                                    bridge_missing += u32::from(step - 1);
+                                }
+                            }
+                            prev = Some(pending_seq);
+                            if seq.accept(pending_seq) {
+                                delivered += 1;
+                                batcher.push_slice(&payload);
+                            }
+                        }
+                        info!(
+                            target: "iptv::fcc",
+                            "FCC handoff flush multicast={} reason={} pre_unicast_seq={:?} current_seq={:?} first_mcast_seq={:?} handoff_gap={:?} buffered={} delivered={} first={:?} last={:?} bridge_gaps={} bridge_missing={}",
+                            multi_addr,
+                            switch_reason.unwrap_or("?"),
+                            pre_unicast_seq,
+                            seq.current(),
+                            handoff.first_mcast_seq,
+                            handoff_gap,
+                            buffered,
+                            delivered,
+                            first_pending,
+                            last_pending,
+                            bridge_gaps,
+                            bridge_missing
+                        );
+                        active_multicast_socket = transition_multicast_socket.take();
+                    } else {
+                        active_multicast_socket = transition_multicast_socket.take();
+                    }
                 }
             }
+            Err(err) => {
+                warn!(target: "iptv::fcc", "failed to create FCC socket, fallback to multicast: {}", err);
+            }
         }
+    }
 
-        let switched_to_multicast = active_multicast_socket.is_some();
-        let socket = match active_multicast_socket.take() {
-            Some(socket) => socket,
-            None => match join_multicast_socket(multi_addr, interface, if_name.as_deref()) {
-                Ok(socket) => socket,
-                Err(err) => {
-                    error!(
-                        "failed to join multicast {} via {} (if_name={:?}): {}",
-                        multi_addr, interface, if_name, err
-                    );
-                    return;
-                }
-            },
-        };
-
-        if use_multicast {
-            info!("Udp proxy joined {}", multi_addr);
-        } else if switched_to_multicast {
-            info!(
-                target: "iptv::fcc",
-                "continuing on multicast after FCC switchover multicast={} interface={} if_name={:?}",
-                multi_addr,
-                interface,
-                if_name
-            );
-        } else {
-            info!(
-                target: "iptv::fcc",
-                "fallback to plain multicast after FCC bootstrap multicast={} interface={} if_name={:?}",
-                multi_addr,
-                interface,
-                if_name
-            );
+    if aborted || ctx.should_stop() {
+        batcher.flush();
+        if let Some(mcast_sock) = active_multicast_socket.take() {
+            leave_multicast_socket(&mcast_sock, multi_addr, interface, if_name.as_deref());
         }
+        debug!("UDP stream closed for {}", multi_addr);
+        return;
+    }
 
-        let mut frames = UdpFramed::new(socket, BytesCodec::new());
-        while let Some(item) = frames.next().await {
-            match item {
-                Ok((bytes, _peer)) => {
-                    let bytes = bytes.freeze();
-                    if let Some((next, range)) = parse_mpegts_rtp(bytes.as_ref())
-                        && seq.accept(next)
-                    {
-                        yield Ok(bytes.slice(range));
-                    }
-                }
-                Err(e) => {
-                    error!("UDP read error: {}", e);
+    let switched_to_multicast = active_multicast_socket.is_some();
+    let socket = match active_multicast_socket.take() {
+        Some(socket) => socket,
+        None => match join_multicast_socket(multi_addr, interface, if_name.as_deref()) {
+            Ok(socket) => socket,
+            Err(err) => {
+                error!(
+                    "failed to join multicast {} via {} (if_name={:?}): {}",
+                    multi_addr, interface, if_name, err
+                );
+                return;
+            }
+        },
+    };
+
+    if use_multicast {
+        info!("Udp proxy joined {}", multi_addr);
+    } else if switched_to_multicast {
+        info!(
+            target: "iptv::fcc",
+            "continuing on multicast after FCC switchover multicast={} interface={} if_name={:?}",
+            multi_addr,
+            interface,
+            if_name
+        );
+    } else {
+        info!(
+            target: "iptv::fcc",
+            "fallback to plain multicast after FCC bootstrap multicast={} interface={} if_name={:?}",
+            multi_addr,
+            interface,
+            if_name
+        );
+    }
+
+    let mut recv_buf = vec![0u8; UDP_DATAGRAM_BUF_LEN];
+    loop {
+        if ctx.should_stop() {
+            break;
+        }
+        batcher.flush_if_expired(tokio::time::Instant::now());
+
+        tokio::select! {
+            _ = ctx.cancel().cancelled() => break,
+            _ = ctx.zero_receivers().notified() => {
+                if ctx.should_stop() {
                     break;
                 }
             }
+            item = socket.recv(&mut recv_buf) => {
+                match item {
+                    Ok(size) => {
+                        if let Some((next, range)) = parse_mpegts_rtp(&recv_buf[..size])
+                            && seq.accept(next)
+                        {
+                            batcher.push_slice(&recv_buf[range]);
+                        }
+                        for _ in 0..UDP_DRAIN_BURST_PACKETS {
+                            match socket.try_recv(&mut recv_buf) {
+                                Ok(extra_size) => {
+                                    if let Some((next, range)) = parse_mpegts_rtp(&recv_buf[..extra_size])
+                                        && seq.accept(next)
+                                    {
+                                        batcher.push_slice(&recv_buf[range]);
+                                    }
+                                }
+                                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        error!("UDP read error: {}", e);
+                        break;
+                    }
+                }
+            }
+            _ = async {
+                tokio::time::sleep(batcher.remaining_wait(tokio::time::Instant::now())).await;
+            }, if batcher.has_pending() => {
+                batcher.flush();
+            }
         }
-
-        leave_multicast_socket(frames.get_mut(), multi_addr, interface, if_name.as_deref());
-        info!("Udp proxy left {}", multi_addr);
-        error!("Connection closed");
     }
+
+    batcher.flush();
+    leave_multicast_socket(&socket, multi_addr, interface, if_name.as_deref());
+    info!("Udp proxy left {}", multi_addr);
+    debug!("UDP stream closed for {}", multi_addr);
 }
 
 #[cfg(test)]
@@ -1548,10 +1695,10 @@ mod tests {
 
     #[actix_web::test]
     async fn rtsp_source_batches_payloads_and_sends_teardown_on_drop() {
-        use std::sync::Arc;
+        use crate::shared_proxy::SharedProxyRegistry;
+        use futures_util::StreamExt;
         use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
-        use tokio::sync::Semaphore;
 
         async fn read_req(sock: &mut tokio::net::TcpStream) -> String {
             use tokio::io::AsyncReadExt;
@@ -1625,11 +1772,16 @@ mod tests {
             teardown_req
         });
 
-        let sem = Arc::new(Semaphore::new(1));
-        let permit = sem.try_acquire_owned().unwrap();
-        let stream = rtsp_source(format!("rtsp://user:pw@{addr}/live"), None, permit)
-            .await
-            .unwrap();
+        let registry = SharedProxyRegistry::new();
+        let permit = registry.try_acquire().unwrap();
+        let stream = rtsp_source(
+            format!("rtsp://user:pw@{addr}/live"),
+            None,
+            permit,
+            registry.cancel_token(),
+        )
+        .await
+        .unwrap();
         let mut stream = Box::pin(stream);
 
         // First chunk flushes on >= 16KB threshold (13 * 1316 = 17,108 bytes).

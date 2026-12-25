@@ -147,7 +147,8 @@ fn assign_groups(mut entries: Vec<ChannelEntry>, ctx: &EntryBuildContext) -> Vec
                     output.extend(picked);
                 }
             }
-        } else if let Some(regex) = group_entry.regex.as_ref() {
+        }
+        if let Some(regex) = group_entry.regex.as_ref() {
             let matched_keys: Vec<String> = by_alias
                 .keys()
                 .filter(|alias| regex.is_match(alias))
@@ -439,6 +440,51 @@ match_regex = "^体育.*"
                 ("体育赛事", "体育", 0),
                 ("地方台", "其他", 0),
             ]
+        );
+    }
+
+    #[test]
+    fn group_with_both_channels_and_match_regex_claims_explicit_first_then_regex() {
+        let config: Config = toml::from_str(
+            r#"
+[groups]
+default_group = "其他"
+
+[[groups.entries]]
+group = "央视"
+channels = ["CCTV2"]
+match_regex = "^CCTV.*"
+"#,
+        )
+        .unwrap();
+        let compiled = compile_config(&config).unwrap();
+        let ctx = EntryBuildContext {
+            config: &config,
+            compiled: &compiled,
+        };
+
+        assert_eq!(
+            resolve_group_for_alias("CCTV2", &compiled, &config.groups.default_group),
+            "央视"
+        );
+        assert_eq!(
+            resolve_group_for_alias("CCTV1", &compiled, &config.groups.default_group),
+            "央视"
+        );
+
+        let entries = vec![
+            make_entry(0, "CCTV1"),
+            make_entry(1, "CCTV2"),
+            make_entry(2, "湖南卫视"),
+        ];
+        let finalized = finalize_entries(entries, &ctx);
+        let summary: Vec<(&str, &str)> = finalized
+            .iter()
+            .map(|e| (e.alias_name.as_str(), e.group.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![("CCTV2", "央视"), ("CCTV1", "央视"), ("湖南卫视", "其他")]
         );
     }
 }

@@ -28,7 +28,7 @@ struct CachedEndpoint {
 }
 
 pub(crate) struct UpstreamAuthManager {
-    eds_url: String,
+    eds_url: Mutex<String>,
     status: Mutex<AuthStatus>,
     endpoint: Mutex<Option<CachedEndpoint>>,
     endpoint_gate: AsyncMutex<()>,
@@ -44,7 +44,7 @@ impl Default for UpstreamAuthManager {
 impl UpstreamAuthManager {
     pub(crate) fn with_eds_url(eds_url: String) -> Self {
         Self {
-            eds_url,
+            eds_url: Mutex::new(eds_url),
             status: Mutex::new(AuthStatus::default()),
             endpoint: Mutex::new(None),
             endpoint_gate: AsyncMutex::new(()),
@@ -71,7 +71,11 @@ impl UpstreamAuthManager {
     }
 
     pub(crate) fn on_config_change(&self, previous: &EffectiveArgs, next: &EffectiveArgs) {
-        if previous.interface != next.interface || previous.upstream != next.upstream {
+        if previous.interface != next.interface
+            || previous.upstream != next.upstream
+            || previous.eds_url != next.eds_url
+        {
+            *self.eds_url.lock().unwrap_or_else(|e| e.into_inner()) = next.eds_url.clone();
             self.invalidate_endpoint();
             let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
             status.last_success = None;
@@ -112,7 +116,12 @@ impl UpstreamAuthManager {
             }
         };
 
-        let base_url = match discover_base_url(&client, &self.eds_url, &creds.user).await {
+        let eds_url = self
+            .eds_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let base_url = match discover_base_url(&client, &eds_url, &creds.user).await {
             Ok(base_url) => base_url,
             Err(error) => {
                 self.invalidate_endpoint();

@@ -1,4 +1,5 @@
 use crate::{args::UpstreamCredentials, upstream_auth::UpstreamAuthManager};
+use actix_web::web::Bytes;
 use anyhow::{Result, anyhow};
 use des::TdesEde3;
 use ecb::cipher::{BlockModeEncrypt, KeyInit, block_padding::Pkcs7};
@@ -22,7 +23,10 @@ pub(crate) fn build_client_with_if(
 ) -> Result<Client> {
     let timeout = Duration::new(5, 0);
     #[allow(unused_mut)]
-    let mut client = Client::builder().timeout(timeout).cookie_store(true);
+    let mut client = Client::builder()
+        .timeout(timeout)
+        .cookie_store(true)
+        .no_proxy();
 
     #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
     if let Some(i) = if_name {
@@ -324,8 +328,8 @@ pub(crate) async fn get_channels(
                         channel.epg.push(Program {
                             start: bill.start_time,
                             stop: bill.end_time,
-                            title: bill.name.clone(),
-                            desc: bill.name,
+                            title: bill.name,
+                            desc: String::new(),
                         });
                     }
                 }
@@ -362,7 +366,7 @@ pub(crate) async fn get_icon(
     creds: &UpstreamCredentials,
     interface: Option<&str>,
     id: &str,
-) -> Result<Vec<u8>> {
+) -> Result<Bytes> {
     let (client, base_url) = upstream_auth.resolve_session(creds, interface).await?;
     let url = Url::parse(&format!(
         "{base_url}/EPG/jsp/iptvsnmv3/en/list/images/channelIcon/{id}.png"
@@ -381,7 +385,7 @@ pub(crate) async fn get_icon(
         }
         return Err(error.into());
     }
-    Ok(response.bytes().await?.to_vec())
+    Ok(response.bytes().await?)
 }
 
 #[cfg(test)]

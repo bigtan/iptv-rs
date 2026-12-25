@@ -1,14 +1,16 @@
 use crate::{
-    AppState, apply_alias,
+    AppState, ClientEntryContext, apply_alias,
     auth::check_auth,
-    build_local_entries,
+    build_finalized_entries,
     fcc::{FccOptions, parse_fcc_server},
     get_channels_cached, get_icon_cached,
-    playlist::{EntryBuildContext, finalize_entries, render_playlist},
-    protect_local_entry_urls, proxy,
+    playlist::render_playlist,
+    proxy,
     rtsp_client::is_auth_status as is_rtsp_auth_status,
     shared_proxy::{SharedProxyRecvError, SharedProxySubscribeError},
-    xmltv_output::{format_time as to_xmltv_time, render as to_xmltv},
+    xmltv_output::{
+        format_time as to_xmltv_time, render as to_xmltv, render_with_names as to_xmltv_with_names,
+    },
 };
 use actix_web::{
     HttpRequest, HttpResponse, Responder, get,
@@ -18,7 +20,7 @@ use actix_web::{
 use async_stream::stream;
 use chrono::Local;
 use log::{debug, warn};
-use std::{collections::BTreeMap, net::SocketAddrV4, str::FromStr};
+use std::{borrow::Cow, collections::BTreeMap, net::SocketAddrV4, str::FromStr};
 
 pub(crate) fn is_valid_logo_id(id: &str) -> bool {
     !id.is_empty()
@@ -53,22 +55,26 @@ pub(crate) async fn xmltv(state: Data<AppState>, req: HttpRequest) -> impl Respo
     let expected_gen = state.caches.generation();
     let xml = get_channels_cached(&state, &runtime.effective_args, true)
         .await
-        .and_then(|mut ch| {
+        .and_then(|ch| {
             let live = state.runtime();
             if live.config.xmltv.use_alias_name {
-                for channel in ch.iter_mut() {
+                to_xmltv_with_names(&ch, |channel| {
                     let alias = apply_alias(&channel.name, &live.config, &live.compiled);
-                    let alias = alias.trim().to_string();
-                    if !alias.is_empty() {
-                        channel.name = alias;
+                    let trimmed = alias.trim();
+                    if trimmed.is_empty() {
+                        Cow::Borrowed(channel.name.as_str())
+                    } else {
+                        Cow::Owned(trimmed.to_string())
                     }
-                }
+                })
+            } else {
+                to_xmltv(&ch)
             }
-            to_xmltv(&ch)
         });
 
     match xml {
         Err(e) => {
+            warn!("Failed to build XMLTV document: {e}");
             if let Some(old_xmltv) = state.caches.get_stale_xmltv(&cache_key) {
                 HttpResponse::Ok().content_type("text/xml").body(old_xmltv)
             } else {
@@ -76,8 +82,11 @@ pub(crate) async fn xmltv(state: Data<AppState>, req: HttpRequest) -> impl Respo
             }
         }
         Ok(xml) => {
-            state.caches.put_xmltv(expected_gen, cache_key, xml.clone());
-            HttpResponse::Ok().content_type("text/xml").body(xml)
+            let bytes = Bytes::from(xml);
+            state
+                .caches
+                .put_xmltv(expected_gen, cache_key, bytes.clone());
+            HttpResponse::Ok().content_type("text/xml").body(bytes)
         }
     }
 }
@@ -104,6 +113,7 @@ pub(crate) async fn logo(
     match get_icon_cached(
         &state,
         creds,
+        &runtime.effective_args.eds_url,
         runtime.effective_args.interface.as_deref(),
         &id,
     )
@@ -128,25 +138,9 @@ pub(crate) async fn playlist_handler(state: Data<AppState>, req: HttpRequest) ->
             .body("#EXTM3U\n");
     }
 
-    let scheme = req.connection_info().scheme().to_owned();
-    let host = req.connection_info().host().to_owned();
-    let user_agent = req
-        .headers()
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("Unknown");
-    let is_kodi = user_agent.to_ascii_lowercase().contains("kodi");
-    let playseek = if is_kodi {
-        "{utc:YmdHMS}-{utcend:YmdHMS}"
-    } else {
-        "${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}"
-    };
-
+    let client_ctx = ClientEntryContext::from_req(&req);
     let output_args = &runtime.effective_args;
-    let cache_key = format!(
-        "{scheme}|{host}|{is_kodi}|{}|{}|{}",
-        output_args.udp_proxy, output_args.rtsp_proxy, output_args.fcc_enabled
-    );
+    let cache_key = client_ctx.cache_key(output_args, None);
     if let Some(playlist) = state.caches.get_playlist(&cache_key) {
         return HttpResponse::Ok()
             .content_type("application/vnd.apple.mpegurl")
@@ -156,6 +150,7 @@ pub(crate) async fn playlist_handler(state: Data<AppState>, req: HttpRequest) ->
     let expected_gen = state.caches.generation();
     match get_channels_cached(&state, output_args, false).await {
         Err(e) => {
+            warn!("Failed to build playlist: {e}");
             if let Some(old_playlist) = state.caches.get_stale_playlist(&cache_key) {
                 HttpResponse::Ok()
                     .content_type("application/vnd.apple.mpegurl")
@@ -166,16 +161,9 @@ pub(crate) async fn playlist_handler(state: Data<AppState>, req: HttpRequest) ->
         }
         Ok(ch) => {
             let live = state.runtime();
-            let mut entries =
-                build_local_entries(ch, &live.effective_args, &scheme, &host, playseek, 0, None);
-            let ctx = EntryBuildContext {
-                config: &live.config,
-                compiled: &live.compiled,
-            };
-            protect_local_entry_urls(&mut entries, &live.config);
-            let entries = finalize_entries(entries, &ctx);
+            let entries = build_finalized_entries(&ch, &live, &client_ctx, None);
             let playlist = match render_playlist(&entries, &live.templates) {
-                Ok(playlist) => playlist,
+                Ok(playlist) => Bytes::from(playlist),
                 Err(e) => {
                     return HttpResponse::InternalServerError()
                         .body(format!("Template render error: {}", e));
@@ -255,10 +243,21 @@ pub(crate) async fn rtsp(
     }
     let permit = match state.shared_proxy.try_acquire() {
         Ok(permit) => permit,
+        Err(SharedProxySubscribeError::ShuttingDown) => {
+            return HttpResponse::ServiceUnavailable().body("Server is shutting down");
+        }
         Err(_) => return HttpResponse::ServiceUnavailable().body("Too many active proxy streams"),
     };
+    let cancel = state.shared_proxy.cancel_token();
     let target_url = target.to_string();
-    match proxy::rtsp_source(target_url.clone(), effective_args.interface.clone(), permit).await {
+    match proxy::rtsp_source(
+        target_url.clone(),
+        effective_args.interface.clone(),
+        permit,
+        cancel.clone(),
+    )
+    .await
+    {
         Ok(stream) => HttpResponse::Ok()
             .content_type("video/mp2t")
             .insert_header((header::CACHE_CONTROL, "no-cache"))
@@ -272,12 +271,15 @@ pub(crate) async fn rtsp(
             }
             let permit = match state.shared_proxy.try_acquire() {
                 Ok(permit) => permit,
+                Err(SharedProxySubscribeError::ShuttingDown) => {
+                    return HttpResponse::ServiceUnavailable().body("Server is shutting down");
+                }
                 Err(_) => {
                     return HttpResponse::ServiceUnavailable()
                         .body("Too many active proxy streams");
                 }
             };
-            match proxy::rtsp_source(target_url, effective_args.interface, permit).await {
+            match proxy::rtsp_source(target_url, effective_args.interface, permit, cancel).await {
                 Ok(stream) => HttpResponse::Ok()
                     .content_type("video/mp2t")
                     .insert_header((header::CACHE_CONTROL, "no-cache"))
@@ -310,6 +312,12 @@ async fn udp_like(
         Ok(addr) => addr,
         Err(e) => return HttpResponse::BadRequest().body(format!("Error: {}", e)),
     };
+    if !addr.ip().is_multicast() {
+        return HttpResponse::BadRequest().body(format!(
+            "Invalid multicast address `{}`: IPv4 address must be in 224.0.0.0/4",
+            addr.ip()
+        ));
+    }
     if effective_args.upstream.is_some()
         && let Err(error) = state.upstream_auth.ensure_fresh(&effective_args).await
     {
@@ -361,6 +369,9 @@ async fn udp_like(
         Ok(receiver) => receiver,
         Err(SharedProxySubscribeError::Busy) => {
             return HttpResponse::ServiceUnavailable().body("Too many active proxy streams");
+        }
+        Err(SharedProxySubscribeError::ShuttingDown) => {
+            return HttpResponse::ServiceUnavailable().body("Server is shutting down");
         }
         Err(SharedProxySubscribeError::Poisoned) => {
             return HttpResponse::InternalServerError().body("Shared proxy lock poisoned");
@@ -424,9 +435,11 @@ mod tests {
             passwd: None,
             mac: None,
             imei: None,
+            eds_url: None,
             bind: None,
             bind_interface: None,
             workers: None,
+            max_streams: None,
             address: None,
             interface: None,
             config: None,
@@ -486,6 +499,23 @@ mod tests {
                 "unexpected Cache-Control for {uri}"
             );
             drop(resp);
+        }
+
+        // Non-multicast IPv4 destinations must be rejected before any FCC or UDP activity.
+        for bad_uri in [
+            "/udp/192.168.1.1:5146?fcc=10.0.0.1:8027",
+            "/rtp/127.0.0.1:5146",
+        ] {
+            let resp = actix_test::call_service(
+                &app,
+                actix_test::TestRequest::get().uri(bad_uri).to_request(),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 Bad Request for non-multicast target {bad_uri}"
+            );
         }
     }
 }

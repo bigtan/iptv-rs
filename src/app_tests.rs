@@ -10,9 +10,11 @@ fn cli_args() -> Args {
         passwd: None,
         mac: None,
         imei: None,
+        eds_url: None,
         bind: None,
         bind_interface: None,
         workers: None,
+        max_streams: None,
         address: None,
         interface: None,
         config: None,
@@ -93,10 +95,14 @@ fn proxy_only_mode_and_partial_credentials_validation() {
     let err = build_effective_args(&cli_args(), &partial).unwrap_err();
     assert!(err.to_string().contains("Incomplete upstream credentials"));
 
-    // workers = 0 must error.
+    // workers = 0 and max_streams = 0 must error.
     let mut zero_workers = proxy_cfg.clone();
     zero_workers.app.workers = Some(0);
     assert!(build_effective_args(&cli_args(), &zero_workers).is_err());
+
+    let mut zero_streams = proxy_cfg.clone();
+    zero_streams.app.max_streams = 0;
+    assert!(build_effective_args(&cli_args(), &zero_streams).is_err());
 }
 
 #[actix_web::test]
@@ -213,28 +219,20 @@ fn build_local_entries_rewrites_per_host_and_protected_stream_urls_receive_token
     };
 
     let entries_v4 = build_local_entries(
-        vec![raw_channel.clone()],
+        std::slice::from_ref(&raw_channel),
         &args,
         "http",
         "192.168.1.1:7088",
         "seek",
         0,
-        None,
     );
     assert_eq!(
         entries_v4[0].url,
         "http://192.168.1.1:7088/udp/239.77.0.1:5146?fcc=10.0.0.2:8027"
     );
 
-    let mut entries_v6 = build_local_entries(
-        vec![raw_channel],
-        &args,
-        "http",
-        "[fd00::1]:7088",
-        "seek",
-        0,
-        None,
-    );
+    let mut entries_v6 =
+        build_local_entries(&[raw_channel], &args, "http", "[fd00::1]:7088", "seek", 0);
     assert_eq!(
         entries_v6[0].url,
         "http://[fd00::1]:7088/udp/239.77.0.1:5146?fcc=10.0.0.2:8027"
@@ -246,11 +244,88 @@ fn build_local_entries_rewrites_per_host_and_protected_stream_urls_receive_token
     assert!(entries_v6[0].catchup_source.contains("token=secret"));
     assert!(entries_v6[0].catchup_source.ends_with("&playseek=seek"));
 
-    // Upstream cache key depends solely on credentials + interface + epg flag.
+    // Upstream cache key depends solely on credentials + eds_url + interface + epg flag.
     let creds = args.upstream.as_ref().unwrap();
-    let k1 = upstream_cache_key(creds, args.interface.as_deref(), false);
-    let k2 = upstream_cache_key(creds, args.interface.as_deref(), false);
+    let k1 = upstream_cache_key(creds, &args.eds_url, args.interface.as_deref(), false);
+    let k2 = upstream_cache_key(creds, &args.eds_url, args.interface.as_deref(), false);
     assert_eq!(k1, k2);
+}
+
+#[test]
+fn build_finalized_entries_sorts_and_groups_all_channels_before_applying_limit() {
+    let mut config: Config = toml::from_str(
+        r#"
+[app]
+udp_proxy = true
+
+[[alias.rules]]
+type = "regex"
+pattern = "(?i)^(.+?)(?:[-\\s]|高清|4K)*$"
+replace = "$1"
+
+[[resolution.rules]]
+pattern = "(?i)4k"
+score = 400
+label = "R4K"
+
+[[resolution.rules]]
+pattern = "高清"
+score = 200
+label = "Hd"
+
+[[groups.entries]]
+group = "央视"
+channels = ["CCTV1"]
+"#,
+    )
+    .unwrap();
+    config.auth.token.clear();
+
+    let state = build_test_state(cli_args(), config, None);
+    let runtime = state.runtime();
+    let client = ClientEntryContext {
+        scheme: "http".to_string(),
+        host: "192.168.1.1:7088".to_string(),
+        is_kodi: false,
+        playseek: "seek",
+    };
+
+    // Put low-priority ungrouped channels first and the 4K CCTV1 channel last.
+    let channels = vec![
+        Channel {
+            id: 10,
+            name: "地方台1".to_string(),
+            rtsp: "rtsp://10.0.0.1/10".to_string(),
+            igmp: Some("igmp://239.77.0.10:5146".to_string()),
+            fcc_server: None,
+            epg: Vec::new(),
+            time_shift_url: None,
+        },
+        Channel {
+            id: 11,
+            name: "CCTV1高清".to_string(),
+            rtsp: "rtsp://10.0.0.1/11".to_string(),
+            igmp: Some("igmp://239.77.0.11:5146".to_string()),
+            fcc_server: None,
+            epg: Vec::new(),
+            time_shift_url: None,
+        },
+        Channel {
+            id: 12,
+            name: "CCTV1-4K".to_string(),
+            rtsp: "rtsp://10.0.0.1/12".to_string(),
+            igmp: Some("igmp://239.77.0.12:5146".to_string()),
+            fcc_server: None,
+            epg: Vec::new(),
+            time_shift_url: None,
+        },
+    ];
+
+    let limited = build_finalized_entries(&channels, &runtime, &client, Some(1));
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].channel_id, Some(12));
+    assert_eq!(limited[0].alias_name, "CCTV1");
+    assert_eq!(limited[0].resolution_score, 400);
 }
 
 #[test]
