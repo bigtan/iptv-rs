@@ -58,7 +58,7 @@ from GitHub Releases (`aarch64` and `x86_64`). To package a locally compiled
 binary instead (skipping the release download), pass `IPTV_LOCAL_BIN`:
 
 ```sh
-make package/iptv/compile \
+make package/iptv/compile package/luci-app-iptv/compile \
   IPTV_LOCAL_BIN=/path/to/iptv-rs \
   IPTV_LOCAL_LICENSE=/path/to/LICENSE
 ```

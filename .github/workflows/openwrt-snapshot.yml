@@ -183,17 +183,27 @@ jobs:
           make defconfig
 
           IPTV_BIN="$GITHUB_WORKSPACE/target/${RUST_TARGET}/release/iptv-rs"
+          IPTV_LICENSE="$GITHUB_WORKSPACE/LICENSE"
+          export IPTV_LOCAL_BIN="$IPTV_BIN"
+          export IPTV_LOCAL_LICENSE="$IPTV_LICENSE"
+
           make package/iptv/compile \
             IPTV_LOCAL_BIN="$IPTV_BIN" \
-            IPTV_LOCAL_LICENSE="$GITHUB_WORKSPACE/LICENSE" \
+            IPTV_LOCAL_LICENSE="$IPTV_LICENSE" \
             -j"$(nproc)" || \
           make package/iptv/compile \
             IPTV_LOCAL_BIN="$IPTV_BIN" \
-            IPTV_LOCAL_LICENSE="$GITHUB_WORKSPACE/LICENSE" \
+            IPTV_LOCAL_LICENSE="$IPTV_LICENSE" \
             -j1 V=s
 
-          make package/luci-app-iptv/compile -j"$(nproc)" || \
-          make package/luci-app-iptv/compile -j1 V=s
+          make package/luci-app-iptv/compile \
+            IPTV_LOCAL_BIN="$IPTV_BIN" \
+            IPTV_LOCAL_LICENSE="$IPTV_LICENSE" \
+            -j"$(nproc)" || \
+          make package/luci-app-iptv/compile \
+            IPTV_LOCAL_BIN="$IPTV_BIN" \
+            IPTV_LOCAL_LICENSE="$IPTV_LICENSE" \
+            -j1 V=s
 
       - name: Prepare local packages and first-boot files
         shell: bash
