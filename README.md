@@ -28,9 +28,11 @@ Options:
   -p, --passwd <PASSWD>                    Login password (or config [app].passwd; optional in proxy-only mode)
   -m, --mac <MAC>                          MAC address (or config [app].mac; optional in proxy-only mode)
   -i, --imei <IMEI>                        IMEI (or config [app].imei) [default: ]
+      --eds-url <EDS_URL>                  Upstream EDS authentication URL (or config [app].eds_url)
   -b, --bind <BIND>                        Bind address:port (or config [app].bind) [default: 0.0.0.0:7878]
       --bind-interface <BIND_INTERFACE>    Bind HTTP listener to interface via SO_BINDTODEVICE (or config [app].bind_interface)
       --workers <WORKERS>                  HTTP worker thread count (or config [app].workers)
+      --max-streams <MAX_STREAMS>          Max concurrent active proxy streams (or config [app].max_streams) [default: 64]
   -a, --address <ADDRESS>                  IP address/interface name (or config [app].address) [default: ]
   -I, --interface <INTERFACE>              Interface to request (or config [app].interface)
   -c, --config <CONFIG>                    Config file path (TOML)
@@ -49,10 +51,10 @@ Options:
 - [config/iptv.toml](config/iptv.toml)
 
 主要配置节：
-- `[app]`: 登录信息（纯代理模式下可选）、监听地址（`bind`）、监听网卡绑定（`bind_interface`，在 Linux/OpenWrt 上推荐设为 `"br-lan"`，通过 `SO_BINDTODEVICE` 防止 `[::]:7088` 暴露到 `pppoe-iptv` 或 WAN IPv6）、工作线程数（`workers`，路由器推荐设为 `2`）及代理开关
+- `[app]`: 登录信息（纯代理模式下可选）、上游 EDS 认证地址（`eds_url`，默认广东电信 EDS）、监听地址（`bind`）、监听网卡绑定（`bind_interface`，在 Linux/OpenWrt 上推荐设为 `"br-lan"`，通过 `SO_BINDTODEVICE` 防止 `[::]:7088` 暴露到 `pppoe-iptv` 或 WAN IPv6）、工作线程数（`workers`，路由器推荐设为 `2`）、最大并发代理流数（`max_streams`，默认 `64`）及代理开关
 - `[auth]`: Token 鉴权保护配置，启用 `token` 时默认保护 `playlist`、`xmltv`、`manage`、`rtsp`、`udp` 和 `logo`
 - `[fcc]`: FCC 功能开启与超时参数调优
-  基于 RTP 序列号平滑切换至组播，并在发送 `FCC_TERM` 及重叠切流前等待最小单播播放时长（`switch_min_unicast_ms`）。
+  基于 RTP 序列号平滑切换至组播：组播到达且序列号重叠（overlap）时立即无感切流；在发送 `FCC_TERM` 终止包与触发 `deadline` 兜底前则等待最小单播播放时长（`switch_min_unicast_ms`，默认 `500` ms）。
 - `[alias]`: 频道别名重写规则
 - `[resolution]`: 画质评分与优选规则
 - `[groups]`: 频道分组

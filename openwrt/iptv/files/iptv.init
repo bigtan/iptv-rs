@@ -8,7 +8,7 @@ CONFIG_NAME="iptv"
 TOML_CONFIG="/var/etc/iptv.toml"
 
 toml_escape() {
-	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+	printf '%s' "$1" | tr -d '\r\n' | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
 toml_string() {
@@ -116,6 +116,9 @@ write_resolution_rule() {
 	config_get score "$section" score "0"
 	config_get label "$section" label ""
 	[ -n "$pattern" ] || return 0
+	case "$score" in
+		''|'-'|*[!0-9-]*|?*-*) score=0 ;;
+	esac
 
 	printf '\n[[resolution.rules]]\n'
 	printf 'pattern = '
@@ -140,12 +143,15 @@ write_group_entry() {
 	printf 'group = '
 	toml_string "$group"
 	printf '\n'
+	_array_items=""
+	config_list_foreach "$section" channels append_array_item
+	if [ -n "$_array_items" ] || [ -z "$match_regex" ]; then
+		printf 'channels = [%s]\n' "$_array_items"
+	fi
 	if [ -n "$match_regex" ]; then
 		printf 'match_regex = '
 		toml_string "$match_regex"
 		printf '\n'
-	else
-		write_list_array "$section" channels channels
 	fi
 }
 
@@ -161,9 +167,11 @@ generate_toml() {
 			write_option_string main passwd
 			write_option_string main mac
 			write_option_string main imei
+			write_option_string main eds_url
 			write_option_string main bind
 			write_option_string main bind_interface
 			write_option_optional_uint main workers
+			write_option_optional_uint main max_streams
 			write_option_string main address
 			write_option_string main interface
 			write_option_bool main udp_proxy

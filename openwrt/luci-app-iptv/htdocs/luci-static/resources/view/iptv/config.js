@@ -83,6 +83,12 @@ return L.view.extend({
 		o.rmempty = true;
 		o.description = _('HTTP server worker thread count. Defaults to CPU core count when empty.');
 
+		o = s.option(form.Value, 'max_streams', _('Max concurrent streams'));
+		o.datatype = 'min(1)';
+		o.placeholder = '64';
+		o.rmempty = true;
+		o.description = _('Maximum concurrent active proxy streams (shared UDP channels plus RTSP sessions). Defaults to 64 when empty.');
+
 		o = s.option(form.Value, 'interface', _('IPTV interface'));
 		o.placeholder = 'pppoe-iptv';
 
@@ -113,6 +119,11 @@ return L.view.extend({
 		o.rmempty = true;
 
 		o = s.option(form.Value, 'imei', _('IMEI'));
+
+		o = s.option(form.Value, 'eds_url', _('EDS URL'));
+		o.placeholder = 'http://eds.iptv.gd.cn:8082/EDS/jsp/AuthenticationURL';
+		o.rmempty = true;
+		o.description = _('Upstream IPTV EDS authentication discovery URL. Defaults to Guangdong Telecom EDS when empty.');
 
 		s = m.section(form.NamedSection, 'main', 'service', _('Authentication'));
 		s.anonymous = true;
@@ -147,7 +158,7 @@ return L.view.extend({
 		o = s.option(form.Value, 'fcc_switch_min_unicast_ms', _('Minimum unicast time'));
 		o.datatype = 'uinteger';
 		o.placeholder = '500';
-		o.description = _('Minimum FCC unicast duration (ms) that FCC_TERM and overlap handoff wait before seamlessly switching to multicast. Stall, buffer-cap, and deadline fallbacks may switch earlier if needed.');
+		o.description = _('Minimum FCC unicast duration (ms) before sending FCC_TERM or triggering the deadline fallback. Seamless RTP sequence overlap, stall, and buffer-cap handoffs may switch earlier.');
 
 		s = m.section(form.NamedSection, 'main', 'service', _('Playlist rules'));
 		s.anonymous = true;

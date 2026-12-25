@@ -28,9 +28,11 @@ Options:
   -p, --passwd <PASSWD>                    Login password (or config [app].passwd; optional in proxy-only mode)
   -m, --mac <MAC>                          MAC address (or config [app].mac; optional in proxy-only mode)
   -i, --imei <IMEI>                        IMEI (or config [app].imei) [default: ]
+      --eds-url <EDS_URL>                  Upstream EDS authentication URL (or config [app].eds_url)
   -b, --bind <BIND>                        Bind address:port (or config [app].bind) [default: 0.0.0.0:7878]
       --bind-interface <BIND_INTERFACE>    Bind HTTP listener to interface via SO_BINDTODEVICE (or config [app].bind_interface)
       --workers <WORKERS>                  HTTP worker thread count (or config [app].workers)
+      --max-streams <MAX_STREAMS>          Max concurrent active proxy streams (or config [app].max_streams) [default: 64]
   -a, --address <ADDRESS>                  IP address/interface name (or config [app].address) [default: ]
   -I, --interface <INTERFACE>              Interface to request (or config [app].interface)
   -c, --config <CONFIG>                    Config file path (TOML)
@@ -49,10 +51,10 @@ Example file:
 - [config/iptv.toml](config/iptv.toml)
 
 Key sections:
-- `[app]`: login (optional in proxy-only mode), bind address (`bind`), HTTP listener interface (`bind_interface`, recommended `"br-lan"` on Linux/OpenWrt via `SO_BINDTODEVICE` so `[::]:7088` is not exposed on `pppoe-iptv` or WAN IPv6), HTTP worker count (`workers`, e.g. `2` on routers), and proxy switches
+- `[app]`: login (optional in proxy-only mode), upstream EDS discovery URL (`eds_url`, defaults to Guangdong Telecom EDS), bind address (`bind`), HTTP listener interface (`bind_interface`, recommended `"br-lan"` on Linux/OpenWrt via `SO_BINDTODEVICE` so `[::]:7088` is not exposed on `pppoe-iptv` or WAN IPv6), HTTP worker count (`workers`, e.g. `2` on routers), max concurrent proxy streams (`max_streams`, defaults to `64`), and proxy switches
 - `[auth]`: token protection, defaulting to protecting `playlist`, `xmltv`, `manage`, `rtsp`, `udp`, and `logo` when `auth.token` is set
 - `[fcc]`: FCC enablement and timeout tuning
-  Uses RTP sequence numbers for multicast switchover, waiting `switch_min_unicast_ms` before sending `FCC_TERM` and performing seamless overlap handoff.
+  Uses RTP sequence numbers for multicast switchover: switches immediately on seamless unicast/multicast sequence overlap, while gating `FCC_TERM` signaling and the `deadline` fallback on `switch_min_unicast_ms` (default `500` ms).
 - `[alias]`: alias rewrite rules
 - `[resolution]`: quality scoring rules
 - `[groups]`: channel grouping
