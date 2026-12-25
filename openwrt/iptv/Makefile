@@ -13,10 +13,10 @@ else
 
   ifeq ($(ARCH),aarch64)
     PKG_SOURCE:=iptv-rs-aarch64-unknown-linux-musl.zip
-    PKG_HASH:=0903f95ee9d0c5861e1717b7f6711d3accc0c765624a815307c3f9047643cb24
+    PKG_HASH:=3ce7dd97e0899176cdea1dd7b3489d77921e0c30039f7a0cd85359f5661e7f5b
   else ifeq ($(ARCH),x86_64)
     PKG_SOURCE:=iptv-rs-x86_64-unknown-linux-musl.zip
-    PKG_HASH:=674f79ea344a1beed9d6ad5e7d3e5208a5fda0c51a3d7c9605c9e1a210c437f4
+    PKG_HASH:=5046703a698df8e0b44dffabba33e139c215fd5470cb4724fa3882be717f549b
   else
     PKG_SOURCE:=unsupported-$(ARCH).zip
     PKG_HASH:=skip
