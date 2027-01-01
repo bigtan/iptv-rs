@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       openwrt_version:
-        description: OpenWrt version (snapshot or release version, e.g. 25.12.4)
+        description: OpenWrt version (snapshot or release version, e.g. 25.12.7)
         required: true
         default: snapshot
       profile_file:
@@ -62,9 +62,9 @@ jobs:
 
           PACKAGES_FLAT="$(echo "$PACKAGES" | xargs)"
           if [ "$OPENWRT_VERSION" = "snapshot" ]; then
-            OPENWRT_BASE_URL="https://downloads.openwrt.org/snapshots/targets/${TARGET}/${SUBTARGET}"
+            OPENWRT_BASE_URL="https://downloads.cdn.openwrt.org/snapshots/targets/${TARGET}/${SUBTARGET}"
           else
-            OPENWRT_BASE_URL="https://downloads.openwrt.org/releases/${OPENWRT_VERSION}/targets/${TARGET}/${SUBTARGET}"
+            OPENWRT_BASE_URL="https://downloads.cdn.openwrt.org/releases/${OPENWRT_VERSION}/targets/${TARGET}/${SUBTARGET}"
           fi
 
           {
@@ -97,23 +97,20 @@ jobs:
           export RUSTFLAGS="-C linker-flavor=ld.lld -C linker=${RUST_LLD}"
           cargo build --release --locked --target "$RUST_TARGET"
 
-      - name: Install OpenWrt SDK and ImageBuilder dependencies
+      - name: Install ImageBuilder dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            aria2 build-essential curl file gawk gettext git libncurses-dev \
-            libssl-dev pigz python3 rsync unzip wget xz-utils zlib1g-dev zstd
+            aria2 build-essential curl file gawk gettext libncurses-dev \
+            libssl-dev pigz python3 rsync unzip xz-utils zlib1g-dev zstd
 
-      - name: Resolve OpenWrt SDK and ImageBuilder checksums
+      - name: Resolve OpenWrt ImageBuilder checksum
         id: openwrt_meta
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$WORK_DIR/downloads"
 
-          # Fetch the small directory index (~300 KB) over HTTP/1.1 instead of the
-          # ~31 MB snapshot sha256sums file, which frequently triggers HTTP/2
-          # PROTOCOL_ERROR (curl exit 92) on downloads.openwrt.org.
           curl -fsSL --http1.1 --retry 5 --retry-all-errors --retry-delay 5 \
             --connect-timeout 20 --max-time 60 \
             "${OPENWRT_BASE_URL}/" -o "$WORK_DIR/downloads/index.html"
@@ -122,151 +119,102 @@ jobs:
           import re, shlex, sys
 
           html = open(sys.argv[1], encoding="utf-8", errors="replace").read()
-
-          def find_entry(prefix):
-              pat = re.compile(
-                  rf'href="({prefix}[^"]*\.Linux-x86_64\.tar\.(?:zst|xz))"[^<]*</a></td>\s*'
-                  rf'<td[^>]*class="sh"[^>]*title="([0-9a-f]{{64}})"'
-              )
-              m = pat.search(html)
-              return (m.group(1), m.group(2)) if m else ("", "")
-
-          sdk_file, sdk_sha = find_entry("openwrt-sdk-")
-          ib_file, ib_sha = find_entry("openwrt-imagebuilder-")
-          print(f"SDK_FILE={shlex.quote(sdk_file)}")
-          print(f"SDK_SHA={shlex.quote(sdk_sha)}")
+          pat = re.compile(
+              r'href="(openwrt-imagebuilder-[^"]*\.Linux-x86_64\.tar\.(?:zst|xz))"[^<]*</a></td>\s*'
+              r'<td[^>]*class="sh"[^>]*title="([0-9a-f]{64})"'
+          )
+          m = pat.search(html)
+          ib_file, ib_sha = (m.group(1), m.group(2)) if m else ("", "")
           print(f"IB_FILE={shlex.quote(ib_file)}")
           print(f"IB_SHA={shlex.quote(ib_sha)}")
           PY
           )"
 
-          if [ -z "$SDK_FILE" ] || [ -z "$SDK_SHA" ] || [ -z "$IB_FILE" ] || [ -z "$IB_SHA" ]; then
-            echo "Directory index did not include checksums; falling back to sha256sums..."
+          if [ -z "$IB_FILE" ] || [ -z "$IB_SHA" ]; then
+            echo "Directory index did not include checksum; falling back to sha256sums..."
             curl -fsSL --http1.1 --retry 5 --retry-all-errors --retry-delay 5 \
               --connect-timeout 20 --max-time 180 \
               "${OPENWRT_BASE_URL}/sha256sums" -o "$WORK_DIR/downloads/sha256sums"
 
-            SDK_LINE="$(grep -E '\*openwrt-sdk-.*\.Linux-x86_64\.tar\.(zst|xz)$' "$WORK_DIR/downloads/sha256sums" | head -n 1)"
             IB_LINE="$(grep -E '\*openwrt-imagebuilder-.*\.Linux-x86_64\.tar\.(zst|xz)$' "$WORK_DIR/downloads/sha256sums" | head -n 1)"
-            test -n "$SDK_LINE"
             test -n "$IB_LINE"
-
-            SDK_SHA="${SDK_LINE%% *}"
             IB_SHA="${IB_LINE%% *}"
-            SDK_FILE="${SDK_LINE#*\*}"
             IB_FILE="${IB_LINE#*\*}"
           else
-            SDK_LINE="${SDK_SHA} *${SDK_FILE}"
             IB_LINE="${IB_SHA} *${IB_FILE}"
           fi
 
           {
-            echo "SDK_LINE=${SDK_LINE}"
             echo "IB_LINE=${IB_LINE}"
-            echo "SDK_FILE=${SDK_FILE}"
             echo "IB_FILE=${IB_FILE}"
           } >> "$GITHUB_ENV"
 
-          {
-            echo "sdk_sha=${SDK_SHA}"
-            echo "ib_sha=${IB_SHA}"
-          } >> "$GITHUB_OUTPUT"
+          echo "ib_sha=${IB_SHA}" >> "$GITHUB_OUTPUT"
 
-      - name: Cache OpenWrt SDK and ImageBuilder archives
+      - name: Cache OpenWrt ImageBuilder archive
         id: openwrt_cache
         uses: actions/cache@v5
         with:
-          path: |
-            ${{ env.WORK_DIR }}/downloads/${{ env.SDK_FILE }}
-            ${{ env.WORK_DIR }}/downloads/${{ env.IB_FILE }}
-          key: openwrt-archives-${{ env.TARGET }}-${{ env.SUBTARGET }}-${{ steps.openwrt_meta.outputs.sdk_sha }}-${{ steps.openwrt_meta.outputs.ib_sha }}
+          path: ${{ env.WORK_DIR }}/downloads/${{ env.IB_FILE }}
+          key: openwrt-imagebuilder-${{ env.TARGET }}-${{ env.SUBTARGET }}-${{ steps.openwrt_meta.outputs.ib_sha }}
 
-      - name: Download and extract OpenWrt SDK and ImageBuilder
+      - name: Download and extract OpenWrt ImageBuilder
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$WORK_DIR/downloads" "$WORK_DIR/sdk" "$WORK_DIR/imagebuilder"
+          mkdir -p "$WORK_DIR/downloads" "$WORK_DIR/imagebuilder"
           cd "$WORK_DIR/downloads"
 
           if [ "${{ steps.openwrt_cache.outputs.cache-hit }}" != "true" ]; then
-            echo "Downloading SDK (${SDK_FILE}) and ImageBuilder (${IB_FILE}) in parallel..."
-            printf '%s\n  out=%s\n%s\n  out=%s\n' \
-              "${OPENWRT_BASE_URL}/${SDK_FILE}" "${SDK_FILE}" \
-              "${OPENWRT_BASE_URL}/${IB_FILE}" "${IB_FILE}" | \
-              aria2c --console-log-level=warn --summary-interval=0 \
-                -x 8 -s 8 -k 1M -j 2 --connect-timeout=30 --timeout=60 \
-                --max-tries=8 --retry-wait=5 \
-                --auto-file-renaming=false --allow-overwrite=true \
-                -i -
+            echo "Downloading ImageBuilder (${IB_FILE})..."
+            aria2c --console-log-level=warn --summary-interval=0 \
+              -x 4 -s 4 -k 4M --lowest-speed-limit=50K \
+              --connect-timeout=15 --timeout=30 --max-tries=10 --retry-wait=3 \
+              --auto-file-renaming=false --allow-overwrite=true \
+              -o "${IB_FILE}" "${OPENWRT_BASE_URL}/${IB_FILE}"
           else
-            echo "Using cached SDK (${SDK_FILE}) and ImageBuilder (${IB_FILE})"
+            echo "Using cached ImageBuilder (${IB_FILE})"
           fi
 
-          printf '%s\n%s\n' "$SDK_LINE" "$IB_LINE" | sha256sum -c -
+          printf '%s\n' "$IB_LINE" | sha256sum -c -
+          tar --auto-compress -xf "$IB_FILE" -C "$WORK_DIR/imagebuilder" --strip-components=1
 
-          tar --auto-compress -xf "$SDK_FILE" -C "$WORK_DIR/sdk" --strip-components=1 &
-          PID_SDK=$!
-          tar --auto-compress -xf "$IB_FILE" -C "$WORK_DIR/imagebuilder" --strip-components=1 &
-          PID_IB=$!
-          wait "$PID_SDK" "$PID_IB"
-
-      - name: Build iptv and luci-app-iptv packages with SDK
-        working-directory: ${{ env.WORK_DIR }}/sdk
+      - name: Stage iptv-rs, LuCI UI, and first-boot files
         shell: bash
         run: |
           set -euo pipefail
-          ./scripts/feeds update luci
-          rm -rf package/iptv package/luci-app-iptv
-          cp -a "$GITHUB_WORKSPACE/openwrt/iptv" package/iptv
-          cp -a "$GITHUB_WORKSPACE/openwrt/luci-app-iptv" package/luci-app-iptv
-          make defconfig
+          FILES_DIR="$WORK_DIR/imagebuilder/files"
 
-          IPTV_BIN="$GITHUB_WORKSPACE/target/${RUST_TARGET}/release/iptv-rs"
-          IPTV_LICENSE="$GITHUB_WORKSPACE/LICENSE"
-          export IPTV_LOCAL_BIN="$IPTV_BIN"
-          export IPTV_LOCAL_LICENSE="$IPTV_LICENSE"
+          # iptv-rs daemon, default UCI config, and procd init script
+          install -Dm755 "$GITHUB_WORKSPACE/target/${RUST_TARGET}/release/iptv-rs" \
+            "$FILES_DIR/usr/bin/iptv-rs"
+          install -Dm644 "$GITHUB_WORKSPACE/openwrt/iptv/files/iptv.config" \
+            "$FILES_DIR/etc/config/iptv"
+          install -Dm755 "$GITHUB_WORKSPACE/openwrt/iptv/files/iptv.init" \
+            "$FILES_DIR/etc/init.d/iptv"
 
-          make package/iptv/compile \
-            IPTV_LOCAL_BIN="$IPTV_BIN" \
-            IPTV_LOCAL_LICENSE="$IPTV_LICENSE" \
-            -j"$(nproc)" || \
-          make package/iptv/compile \
-            IPTV_LOCAL_BIN="$IPTV_BIN" \
-            IPTV_LOCAL_LICENSE="$IPTV_LICENSE" \
-            -j1 V=s
+          # luci-app-iptv web UI, menu, and rpcd ACL
+          mkdir -p "$FILES_DIR/www"
+          cp -a "$GITHUB_WORKSPACE/openwrt/luci-app-iptv/htdocs/." "$FILES_DIR/www/"
+          cp -a "$GITHUB_WORKSPACE/openwrt/luci-app-iptv/root/." "$FILES_DIR/"
 
-          make package/luci-app-iptv/compile \
-            IPTV_LOCAL_BIN="$IPTV_BIN" \
-            IPTV_LOCAL_LICENSE="$IPTV_LICENSE" \
-            -j"$(nproc)" || \
-          make package/luci-app-iptv/compile \
-            IPTV_LOCAL_BIN="$IPTV_BIN" \
-            IPTV_LOCAL_LICENSE="$IPTV_LICENSE" \
-            -j1 V=s
+          # Enable iptv service and preserve /etc/config/iptv across sysupgrade
+          mkdir -p "$FILES_DIR/etc/uci-defaults"
+          cat > "$FILES_DIR/etc/uci-defaults/99-iptv-defaults" <<'EOF'
+          #!/bin/sh
 
-      - name: Prepare local packages and first-boot files
-        shell: bash
-        run: |
-          set -euo pipefail
-          IB_DIR="$WORK_DIR/imagebuilder"
-          SDK_DIR="$WORK_DIR/sdk"
+          /etc/init.d/iptv enable
 
-          mkdir -p "$IB_DIR/packages" "$IB_DIR/keys" "$IB_DIR/files/etc/uci-defaults"
-
-          find "$SDK_DIR/bin/packages" -type f \
-            \( -name 'iptv-*.apk' -o -name 'luci-app-iptv-*.apk' -o -name 'iptv_*.ipk' -o -name 'luci-app-iptv_*.ipk' \) \
-            -exec cp -a {} "$IB_DIR/packages/" \;
-
-          ls -la "$IB_DIR/packages"
-
-          if [ -f "$SDK_DIR/public-key.pem" ]; then
-            cp -a "$SDK_DIR/public-key.pem" "$IB_DIR/keys/local-sdk.pem"
-          fi
-          if [ -f "$SDK_DIR/key-build.pub" ]; then
-            cp -a "$SDK_DIR/key-build.pub" "$IB_DIR/keys/"
+          if ! grep -qxF '/etc/config/iptv' /etc/sysupgrade.conf 2>/dev/null; then
+            echo '/etc/config/iptv' >> /etc/sysupgrade.conf
           fi
 
-          cat > "$IB_DIR/files/etc/uci-defaults/99-set-lan-ip" <<EOF
+          exit 0
+          EOF
+          chmod 755 "$FILES_DIR/etc/uci-defaults/99-iptv-defaults"
+
+          # First-boot LAN IP override
+          cat > "$FILES_DIR/etc/uci-defaults/99-set-lan-ip" <<EOF
           #!/bin/sh
 
           uci set network.lan.ipaddr='$LAN_IP'
@@ -275,7 +223,7 @@ jobs:
 
           exit 0
           EOF
-          chmod +x "$IB_DIR/files/etc/uci-defaults/99-set-lan-ip"
+          chmod 755 "$FILES_DIR/etc/uci-defaults/99-set-lan-ip"
 
       - name: Build firmware with ImageBuilder
         working-directory: ${{ env.WORK_DIR }}/imagebuilder
@@ -292,19 +240,15 @@ jobs:
         run: |
           set -euo pipefail
           IB_DIR="$WORK_DIR/imagebuilder"
-          mkdir -p "$GITHUB_WORKSPACE/openwrt-artifacts/targets" "$GITHUB_WORKSPACE/openwrt-artifacts/packages"
+          mkdir -p "$GITHUB_WORKSPACE/openwrt-artifacts/targets"
           rsync -a "$IB_DIR/bin/targets/" "$GITHUB_WORKSPACE/openwrt-artifacts/targets/"
-          rsync -a "$IB_DIR/packages/" "$GITHUB_WORKSPACE/openwrt-artifacts/packages/"
           tar -C "$GITHUB_WORKSPACE/openwrt-artifacts" -I pigz -cf "$GITHUB_WORKSPACE/openwrt-targets.tar.gz" targets
-          tar -C "$GITHUB_WORKSPACE/openwrt-artifacts" -I pigz -cf "$GITHUB_WORKSPACE/openwrt-packages.tar.gz" packages
 
       - name: Upload OpenWrt artifacts
         uses: actions/upload-artifact@v7
         with:
           name: openwrt-snapshot-${{ github.run_number }}
-          path: |
-            openwrt-targets.tar.gz
-            openwrt-packages.tar.gz
+          path: openwrt-targets.tar.gz
           retention-days: 14
 
       - name: Prepare release tag
@@ -318,6 +262,4 @@ jobs:
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: ${{ env.RELEASE_TAG }}
-          files: |
-            openwrt-targets.tar.gz
-            openwrt-packages.tar.gz
+          files: openwrt-targets.tar.gz

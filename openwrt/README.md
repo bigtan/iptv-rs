@@ -67,9 +67,10 @@ GitHub Actions firmware builds
 ------------------------------
 
 The `OpenWrt Snapshot` workflow builds `iptv-rs` directly from the current
-repository (sharing the Rust build cache), packages `iptv` and `luci-app-iptv`
-with the official OpenWrt SDK, and assembles firmware with the official OpenWrt
-ImageBuilder instead of compiling OpenWrt from source.
+repository (sharing the Rust build cache), stages `iptv-rs`, its UCI/init
+files, and `luci-app-iptv` directly into ImageBuilder's `FILES=` overlay, and
+assembles firmware with the official OpenWrt ImageBuilder without downloading
+the OpenWrt SDK or compiling OpenWrt from source.
 
 The default ImageBuilder profile is:
 
