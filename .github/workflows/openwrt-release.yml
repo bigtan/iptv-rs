@@ -185,7 +185,7 @@ jobs:
                 cp -a /work/sdk-out/keys/. keys/
               fi
               make image PROFILE="$PROFILE" PACKAGES="$PACKAGES" FILES=/work/files
-              cp -a bin/targets/. /work/out/
+              cp -r bin/targets/* /work/out/
             '
 
       - name: Collect artifacts
