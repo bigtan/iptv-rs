@@ -110,17 +110,55 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$WORK_DIR/downloads"
-          curl -fsSL --retry 3 "${OPENWRT_BASE_URL}/sha256sums" -o "$WORK_DIR/downloads/sha256sums"
 
-          SDK_LINE="$(grep -E '\*openwrt-sdk-.*\.Linux-x86_64\.tar\.(zst|xz)$' "$WORK_DIR/downloads/sha256sums" | head -n 1)"
-          IB_LINE="$(grep -E '\*openwrt-imagebuilder-.*\.Linux-x86_64\.tar\.(zst|xz)$' "$WORK_DIR/downloads/sha256sums" | head -n 1)"
-          test -n "$SDK_LINE"
-          test -n "$IB_LINE"
+          # Fetch the small directory index (~300 KB) over HTTP/1.1 instead of the
+          # ~31 MB snapshot sha256sums file, which frequently triggers HTTP/2
+          # PROTOCOL_ERROR (curl exit 92) on downloads.openwrt.org.
+          curl -fsSL --http1.1 --retry 5 --retry-all-errors --retry-delay 5 \
+            --connect-timeout 20 --max-time 60 \
+            "${OPENWRT_BASE_URL}/" -o "$WORK_DIR/downloads/index.html"
 
-          SDK_SHA="${SDK_LINE%% *}"
-          IB_SHA="${IB_LINE%% *}"
-          SDK_FILE="${SDK_LINE#*\*}"
-          IB_FILE="${IB_LINE#*\*}"
+          eval "$(python3 - "$WORK_DIR/downloads/index.html" <<'PY'
+          import re, shlex, sys
+
+          html = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+
+          def find_entry(prefix):
+              pat = re.compile(
+                  rf'href="({prefix}[^"]*\.Linux-x86_64\.tar\.(?:zst|xz))"[^<]*</a></td>\s*'
+                  rf'<td[^>]*class="sh"[^>]*title="([0-9a-f]{{64}})"'
+              )
+              m = pat.search(html)
+              return (m.group(1), m.group(2)) if m else ("", "")
+
+          sdk_file, sdk_sha = find_entry("openwrt-sdk-")
+          ib_file, ib_sha = find_entry("openwrt-imagebuilder-")
+          print(f"SDK_FILE={shlex.quote(sdk_file)}")
+          print(f"SDK_SHA={shlex.quote(sdk_sha)}")
+          print(f"IB_FILE={shlex.quote(ib_file)}")
+          print(f"IB_SHA={shlex.quote(ib_sha)}")
+          PY
+          )"
+
+          if [ -z "$SDK_FILE" ] || [ -z "$SDK_SHA" ] || [ -z "$IB_FILE" ] || [ -z "$IB_SHA" ]; then
+            echo "Directory index did not include checksums; falling back to sha256sums..."
+            curl -fsSL --http1.1 --retry 5 --retry-all-errors --retry-delay 5 \
+              --connect-timeout 20 --max-time 180 \
+              "${OPENWRT_BASE_URL}/sha256sums" -o "$WORK_DIR/downloads/sha256sums"
+
+            SDK_LINE="$(grep -E '\*openwrt-sdk-.*\.Linux-x86_64\.tar\.(zst|xz)$' "$WORK_DIR/downloads/sha256sums" | head -n 1)"
+            IB_LINE="$(grep -E '\*openwrt-imagebuilder-.*\.Linux-x86_64\.tar\.(zst|xz)$' "$WORK_DIR/downloads/sha256sums" | head -n 1)"
+            test -n "$SDK_LINE"
+            test -n "$IB_LINE"
+
+            SDK_SHA="${SDK_LINE%% *}"
+            IB_SHA="${IB_LINE%% *}"
+            SDK_FILE="${SDK_LINE#*\*}"
+            IB_FILE="${IB_LINE#*\*}"
+          else
+            SDK_LINE="${SDK_SHA} *${SDK_FILE}"
+            IB_LINE="${IB_SHA} *${IB_FILE}"
+          fi
 
           {
             echo "SDK_LINE=${SDK_LINE}"
@@ -156,7 +194,8 @@ jobs:
               "${OPENWRT_BASE_URL}/${SDK_FILE}" "${SDK_FILE}" \
               "${OPENWRT_BASE_URL}/${IB_FILE}" "${IB_FILE}" | \
               aria2c --console-log-level=warn --summary-interval=0 \
-                -x 8 -s 8 -k 1M -j 2 --max-tries=5 --retry-wait=3 \
+                -x 8 -s 8 -k 1M -j 2 --connect-timeout=30 --timeout=60 \
+                --max-tries=8 --retry-wait=5 \
                 --auto-file-renaming=false --allow-overwrite=true \
                 -i -
           else
