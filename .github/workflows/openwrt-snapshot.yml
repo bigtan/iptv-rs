@@ -46,22 +46,23 @@ jobs:
       CONFIG_FILE: ${{ github.event.inputs.config_file || 'openwrt/configs/mediatek-filogic-snapshot.config' }}
       LAN_IP: ${{ github.event.inputs.lan_ip || '192.168.31.1' }}
       OPENWRT_DIR: ${{ github.workspace }}/openwrt-src
-      CCACHE_DIR: ${{ github.workspace }}/openwrt-src/.ccache
-      CCACHE_MAXSIZE: 1.5G
-      CCACHE_COMPRESS: "1"
-      CCACHE_COMPRESSLEVEL: "6"
-      CCACHE_SLOPPINESS: file_macro,locale,time_macros
 
     steps:
       - name: Free disk space on runner
+        shell: bash
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet &
+          sudo rm -rf /opt/ghc &
+          sudo rm -rf /usr/local/lib/android &
+          sudo rm -rf /opt/hostedtoolcache/CodeQL &
+          wait
           df -h
 
       - name: Checkout iptv-rs
         uses: actions/checkout@v7
 
-      - name: Detect Rust target from OpenWrt config
+      - name: Detect target from OpenWrt config
         id: target_info
         shell: bash
         run: |
@@ -71,28 +72,29 @@ jobs:
           BOARD="$(sed -n 's/^CONFIG_TARGET_BOARD="\([^"]*\)"$/\1/p' "$GITHUB_WORKSPACE/$CONFIG_FILE" | head -n 1)"
           SUBTARGET="$(sed -n 's/^CONFIG_TARGET_SUBTARGET="\([^"]*\)"$/\1/p' "$GITHUB_WORKSPACE/$CONFIG_FILE" | head -n 1)"
           case "$ARCH" in
-            aarch64) RUST_TARGET="aarch64-unknown-linux-musl" ;;
-            x86_64)  RUST_TARGET="x86_64-unknown-linux-musl" ;;
+            aarch64) TARGET_TRIPLE="aarch64-unknown-linux-musl" ;;
+            x86_64)  TARGET_TRIPLE="x86_64-unknown-linux-musl" ;;
             *)
               echo "Unsupported CONFIG_ARCH: ${ARCH}" >&2
               exit 1
               ;;
           esac
           {
-            echo "RUST_TARGET=${RUST_TARGET}"
+            echo "BOARD=${BOARD:-unknown}"
+            echo "TARGET_TRIPLE=${TARGET_TRIPLE}"
             echo "TARGET_KEY=${BOARD:-unknown}-${SUBTARGET:-unknown}-${ARCH}"
           } >> "$GITHUB_ENV"
-          echo "rust_target=${RUST_TARGET}" >> "$GITHUB_OUTPUT"
+          echo "target_triple=${TARGET_TRIPLE}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ steps.target_info.outputs.rust_target }}
+          targets: ${{ steps.target_info.outputs.target_triple }}
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "build-${{ steps.target_info.outputs.rust_target }}"
+          shared-key: "build-${{ steps.target_info.outputs.target_triple }}"
 
       - name: Build iptv-rs binary
         shell: bash
@@ -100,8 +102,8 @@ jobs:
           set -euo pipefail
           HOST_TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"
           RUST_LLD="$(rustc --print sysroot)/lib/rustlib/${HOST_TRIPLE}/bin/rust-lld"
-          export RUSTFLAGS="-C linker-flavor=ld.lld -C linker=${RUST_LLD}"
-          cargo build --release --locked --target "$RUST_TARGET"
+          RUSTFLAGS="-C linker-flavor=ld.lld -C linker=${RUST_LLD}" \
+            cargo build --release --locked --target "$TARGET_TRIPLE"
 
       - name: Install OpenWrt build dependencies
         run: |
@@ -114,14 +116,60 @@ jobs:
             python3-dev python3-setuptools rsync subversion swig texinfo \
             time u-boot-tools unzip wget xsltproc xxd zlib1g-dev zstd
 
-      - name: Clone OpenWrt source from GitHub
+      - name: Clone OpenWrt source and compute toolchain hash
         id: openwrt_src
         shell: bash
         run: |
           set -euo pipefail
           git clone --depth 1 --branch "$OPENWRT_REF" https://github.com/openwrt/openwrt.git "$OPENWRT_DIR"
-          TOOLS_HASH="$(git -C "$OPENWRT_DIR" rev-parse HEAD:tools HEAD:toolchain HEAD:include | sha256sum | awk '{print $1}')"
-          echo "tools_hash=${TOOLS_HASH}" >> "$GITHUB_OUTPUT"
+
+          # Route all OpenWrt feeds over GitHub's internal network instead of git.openwrt.org.
+          sed -e 's|https://git.openwrt.org/feed/|https://github.com/openwrt/|g' \
+              -e 's|https://git.openwrt.org/project/|https://github.com/openwrt/|g' \
+              "$OPENWRT_DIR/feeds.conf.default" > "$OPENWRT_DIR/feeds.conf"
+
+          TOOLS_HASH="$(
+            {
+              git -C "$OPENWRT_DIR" rev-parse HEAD:tools HEAD:toolchain
+              (
+                cd "$OPENWRT_DIR"
+                shopt -s nullglob
+                CANDIDATES=(
+                  Makefile
+                  rules.mk
+                  include/host-build.mk
+                  include/toolchain-build.mk
+                  include/autotools.mk
+                  include/cmake.mk
+                  include/meson.mk
+                  include/quilt.mk
+                  include/unpack.mk
+                  include/download.mk
+                  include/depends.mk
+                  include/subdir.mk
+                  include/toplevel.mk
+                  include/hardening.mk
+                  include/kernel-version.mk
+                  include/kernel-defaults.mk
+                  include/kernel-[0-9]*
+                  "target/linux/${BOARD}/Makefile"
+                )
+                if [ "${#CANDIDATES[@]}" -gt 0 ]; then
+                  find "${CANDIDATES[@]}" -maxdepth 0 -type f 2>/dev/null | LC_ALL=C sort | xargs -r sha256sum
+                fi
+              )
+              grep -E '^CONFIG_(TARGET_BOARD|TARGET_SUBTARGET|TARGET_ARCH|TARGET_INITRAMFS_COMPRESSION_|TARGET_apm821xx|TARGET_gemini|TARGET_ath79|TARGET_mxs|TARGET_realtek|TARGET_tegra|ARCH|CPU_TYPE|LIBC|USE_MUSL|MUSL|GLIBC|GCC|BINUTILS|GDB|TOOLCHAIN|KERNEL_GIT|EXTERNAL_TOOLCHAIN|BUILD_ALL_HOST_TOOLS|PACKAGE_kmod-b43|SDK|USES_MINOR|USE_SPARSE|USE_LLVM_BUILD|USE_MOLD|USE_RUST|RUST_|BUILD_BINDGEN|USE_CBINDGEN|USE_CORROSION|CCACHE)' \
+                "$GITHUB_WORKSPACE/$CONFIG_FILE" | LC_ALL=C sort || true
+            } | sha256sum | awk '{print $1}'
+          )"
+          CONFIG_HASH="$(sha256sum "$GITHUB_WORKSPACE/$CONFIG_FILE" | awk '{print $1}')"
+
+          echo "Computed tools_hash=${TOOLS_HASH}"
+          echo "Computed config_hash=${CONFIG_HASH}"
+          {
+            echo "tools_hash=${TOOLS_HASH}"
+            echo "config_hash=${CONFIG_HASH}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Cache OpenWrt tools and toolchain
         id: toolchain_cache
@@ -129,36 +177,51 @@ jobs:
         with:
           path: |
             ${{ env.OPENWRT_DIR }}/staging_dir/host
-            ${{ env.OPENWRT_DIR }}/staging_dir/hostpkg
             ${{ env.OPENWRT_DIR }}/staging_dir/toolchain-*
-          key: openwrt-toolchain-${{ env.OPENWRT_REF }}-${{ env.TARGET_KEY }}-${{ hashFiles(env.CONFIG_FILE) }}-${{ steps.openwrt_src.outputs.tools_hash }}
+          key: openwrt-toolchain-${{ env.OPENWRT_REF }}-${{ env.TARGET_KEY }}-${{ steps.openwrt_src.outputs.tools_hash }}
           restore-keys: |
-            openwrt-toolchain-${{ env.OPENWRT_REF }}-${{ env.TARGET_KEY }}-${{ hashFiles(env.CONFIG_FILE) }}-
             openwrt-toolchain-${{ env.OPENWRT_REF }}-${{ env.TARGET_KEY }}-
 
-      - name: Cache OpenWrt downloads
-        uses: actions/cache@v5
+      - name: Restore OpenWrt downloads cache
+        id: dl_cache
+        uses: actions/cache/restore@v5
         with:
           path: ${{ env.OPENWRT_DIR }}/dl
-          key: openwrt-dl-${{ env.OPENWRT_REF }}-${{ hashFiles(env.CONFIG_FILE) }}-${{ github.run_id }}
+          key: openwrt-dl-${{ env.OPENWRT_REF }}-${{ steps.openwrt_src.outputs.config_hash }}
           restore-keys: |
-            openwrt-dl-${{ env.OPENWRT_REF }}-${{ hashFiles(env.CONFIG_FILE) }}-
             openwrt-dl-${{ env.OPENWRT_REF }}-
 
-      - name: Cache OpenWrt ccache
-        uses: actions/cache@v5
+      - name: Restore OpenWrt ccache
+        id: ccache_restore
+        uses: actions/cache/restore@v5
         with:
-          path: ${{ env.CCACHE_DIR }}
-          key: openwrt-ccache-${{ env.OPENWRT_REF }}-${{ env.TARGET_KEY }}-${{ hashFiles(env.CONFIG_FILE) }}-${{ github.run_id }}
+          path: ${{ env.OPENWRT_DIR }}/.ccache
+          key: openwrt-ccache-${{ env.OPENWRT_REF }}-${{ env.TARGET_KEY }}-${{ steps.openwrt_src.outputs.config_hash }}
           restore-keys: |
-            openwrt-ccache-${{ env.OPENWRT_REF }}-${{ env.TARGET_KEY }}-${{ hashFiles(env.CONFIG_FILE) }}-
             openwrt-ccache-${{ env.OPENWRT_REF }}-${{ env.TARGET_KEY }}-
 
-      - name: Configure ccache
+      - name: Configure ccache and snapshot initial cache state
+        shell: bash
         run: |
-          mkdir -p "$CCACHE_DIR"
-          ccache -M "$CCACHE_MAXSIZE"
-          ccache -z
+          set -euo pipefail
+          CCACHE_DIR="$OPENWRT_DIR/.ccache"
+          {
+            echo "CCACHE_DIR=${CCACHE_DIR}"
+            echo "CCACHE_MAXSIZE=1.5G"
+            echo "CCACHE_COMPRESS=1"
+            echo "CCACHE_COMPRESSLEVEL=6"
+            echo "CCACHE_SLOPPINESS=file_macro,locale,time_macros"
+          } >> "$GITHUB_ENV"
+
+          mkdir -p "$CCACHE_DIR" "$OPENWRT_DIR/dl"
+          CCACHE_DIR="$CCACHE_DIR" ccache -M 1.5G
+          CCACHE_DIR="$CCACHE_DIR" ccache -z
+          touch "$RUNNER_TEMP/ccache.marker"
+
+          find "$OPENWRT_DIR/dl" -type f \( -name '*.dl' -o -name '*.hash' \) -delete
+          DL_HASH_BEFORE="$(find "$OPENWRT_DIR/dl" -type f -printf '%P:%s\n' 2>/dev/null | LC_ALL=C sort | sha256sum | awk '{print $1}')"
+          echo "DL_HASH_BEFORE=${DL_HASH_BEFORE}" >> "$GITHUB_ENV"
+          echo "Initial dl_hash=${DL_HASH_BEFORE}"
 
       - name: Update and install OpenWrt feeds
         working-directory: ${{ env.OPENWRT_DIR }}
@@ -189,10 +252,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          find "$OPENWRT_DIR/staging_dir/host/stamp" \
-               "$OPENWRT_DIR/staging_dir/hostpkg/stamp" \
-               "$OPENWRT_DIR/staging_dir"/toolchain-*/stamp \
-               -type f -exec touch {} + 2>/dev/null || true
+          STAMP_REF="$(mktemp)"
+          trap 'rm -f "$STAMP_REF"' EXIT
+          touch "$STAMP_REF"
+
+          STAMP_DIRS=()
+          [ -d "$OPENWRT_DIR/staging_dir/host/stamp" ] && STAMP_DIRS+=("$OPENWRT_DIR/staging_dir/host/stamp")
+          for d in "$OPENWRT_DIR/staging_dir"/toolchain-*/stamp; do
+            [ -d "$d" ] && STAMP_DIRS+=("$d")
+          done
+          if [ "${#STAMP_DIRS[@]}" -gt 0 ]; then
+            find "${STAMP_DIRS[@]}" -type f -exec touch -r "$STAMP_REF" {} +
+          fi
 
       - name: Add first-boot LAN IP override
         run: |
@@ -209,11 +280,12 @@ jobs:
           chmod +x "$OPENWRT_DIR/files/etc/uci-defaults/99-set-lan-ip"
 
       - name: Download sources
+        id: dl_step
         working-directory: ${{ env.OPENWRT_DIR }}
         shell: bash
         run: |
           set -euo pipefail
-          IPTV_BIN="$GITHUB_WORKSPACE/target/${RUST_TARGET}/release/iptv-rs"
+          IPTV_BIN="$GITHUB_WORKSPACE/target/${TARGET_TRIPLE}/release/iptv-rs"
           make download -j"$(nproc)" \
             IPTV_LOCAL_BIN="$IPTV_BIN" \
             IPTV_LOCAL_LICENSE="$GITHUB_WORKSPACE/LICENSE" || \
@@ -221,21 +293,30 @@ jobs:
             IPTV_LOCAL_BIN="$IPTV_BIN" \
             IPTV_LOCAL_LICENSE="$GITHUB_WORKSPACE/LICENSE"
 
+          find "$OPENWRT_DIR/dl" -type f \( -name '*.dl' -o -name '*.hash' \) -delete
+          DL_HASH_AFTER="$(find "$OPENWRT_DIR/dl" -type f -printf '%P:%s\n' 2>/dev/null | LC_ALL=C sort | sha256sum | awk '{print $1}')"
+          echo "Updated dl_hash=${DL_HASH_AFTER}"
+          echo "dl_hash=${DL_HASH_AFTER}" >> "$GITHUB_OUTPUT"
+          if [ "$DL_HASH_AFTER" != "$DL_HASH_BEFORE" ]; then
+            echo "dl_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "dl_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build tools and toolchain
         if: steps.toolchain_cache.outputs.cache-hit != 'true'
         working-directory: ${{ env.OPENWRT_DIR }}
         shell: bash
         run: |
           set -euo pipefail
-          make tools/install -j"$(nproc)" || make tools/install -j1 V=s
-          make toolchain/install -j"$(nproc)" || make toolchain/install -j1 V=s
+          make prepare -j"$(nproc)" || make prepare -j1 V=s
 
       - name: Build firmware and packages
         working-directory: ${{ env.OPENWRT_DIR }}
         shell: bash
         run: |
           set -euo pipefail
-          IPTV_BIN="$GITHUB_WORKSPACE/target/${RUST_TARGET}/release/iptv-rs"
+          IPTV_BIN="$GITHUB_WORKSPACE/target/${TARGET_TRIPLE}/release/iptv-rs"
           make -j"$(nproc)" \
             IPTV_LOCAL_BIN="$IPTV_BIN" \
             IPTV_LOCAL_LICENSE="$GITHUB_WORKSPACE/LICENSE" || \
@@ -243,9 +324,39 @@ jobs:
             IPTV_LOCAL_BIN="$IPTV_BIN" \
             IPTV_LOCAL_LICENSE="$GITHUB_WORKSPACE/LICENSE"
 
-      - name: Show ccache statistics
+      - name: Check ccache changes and show statistics
+        id: ccache_check
         if: always()
-        run: ccache -s
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${CCACHE_DIR:-}" ]; then
+            ccache -s || true
+          fi
+          NEW_FILES=0
+          if [ -n "${CCACHE_DIR:-}" ] && [ -d "$CCACHE_DIR" ] && [ -f "$RUNNER_TEMP/ccache.marker" ]; then
+            NEW_FILES="$(find "$CCACHE_DIR" -type f ! -name '*stats*' ! -name 'ccache.conf' -newer "$RUNNER_TEMP/ccache.marker" | wc -l)"
+          fi
+          echo "New ccache files: ${NEW_FILES}"
+          if [ "$NEW_FILES" -ge 10 ]; then
+            echo "ccache_save=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ccache_save=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save OpenWrt downloads cache
+        if: steps.dl_step.outputs.dl_changed == 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.OPENWRT_DIR }}/dl
+          key: openwrt-dl-${{ env.OPENWRT_REF }}-${{ steps.dl_step.outputs.dl_hash }}
+
+      - name: Save OpenWrt ccache
+        if: steps.ccache_check.outputs.ccache_save == 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.OPENWRT_DIR }}/.ccache
+          key: openwrt-ccache-${{ env.OPENWRT_REF }}-${{ env.TARGET_KEY }}-${{ github.run_id }}
 
       - name: Collect artifacts
         shell: bash

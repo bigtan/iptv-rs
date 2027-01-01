@@ -69,20 +69,36 @@ GitHub Actions firmware builds
 Two workflows are provided:
 
 1. **`OpenWrt Snapshot`** (`.github/workflows/openwrt-snapshot.yml`):
-   - Builds OpenWrt `main` (snapshot) directly from the GitHub source repository
+   - Builds OpenWrt `main` (snapshot) directly from `github.com/openwrt/openwrt`
+     with all feeds rewritten from `git.openwrt.org` to `github.com/openwrt/*`
      using `openwrt/configs/mediatek-filogic-snapshot.config`, avoiding slow
      upstream snapshot tarball downloads.
-   - Compiles `iptv-rs` locally (sharing the Rust build cache) and injects it
-     via `IPTV_LOCAL_BIN`.
-   - Uses 3-tier OpenWrt caching (`staging_dir/host*` + `toolchain-*`, `dl/`,
-     and `ccache`) to accelerate rebuilds.
+   - Compiles `iptv-rs` locally (sharing the exact `Swatinem/rust-cache@v2`
+     cache with `build.yml` and `release.yml`) and injects it via
+     `IPTV_LOCAL_BIN`.
+   - Uses 3-tier, zero-waste OpenWrt caching:
+     - `staging_dir/host` + `staging_dir/toolchain-*` keyed on the exact
+       `tools/` + `toolchain/` tree hashes, build-relevant `.mk` files, and
+       toolchain-related `.config` flags, with uniform nanosecond `touch -r`
+       stamp refresh on exact cache hits (`make prepare` on cache misses).
+     - `dl/` restored via `actions/cache/restore@v5` and saved via
+       `actions/cache/save@v5` under a content-addressed key only when changed.
+     - `.ccache` restored via `actions/cache/restore@v5` and saved only when
+       new cache objects are generated (`>= 10` files).
    - Triggers on `v*` tag pushes and manual `workflow_dispatch`.
 
 2. **`OpenWrt Release`** (`.github/workflows/openwrt-release.yml`):
    - Builds firmware for official OpenWrt releases (e.g. `25.12.7`) using
      official pre-baked `ghcr.io/openwrt/sdk` and `ghcr.io/openwrt/imagebuilder`
-     containers over GitHub's internal network.
+     containers over GitHub's internal network, pulled in parallel with
+     `iptv-rs` compilation (sharing the same `Swatinem/rust-cache@v2` cache).
+   - Rewrites SDK `luci` feed URLs to `github.com/openwrt/*`, caches
+     ImageBuilder's `/builder/dl` package cache conditionally via
+     `actions/cache/restore@v5` + `save@v5`, and prefers a fast US mirror
+     (`mirror.math.princeton.edu`) with `downloads.cdn.openwrt.org` fallback.
    - Uses concise ImageBuilder profile files under `openwrt/profiles/` (edit
-     `PACKAGES` to add `pkg-name` or remove `-pkg-name`).
+     `PACKAGES` to add `pkg-name` or remove `-pkg-name`):
+     - `openwrt/profiles/glinet-gl-mt6000.conf` (default, supported in `25.12.7`).
+     - `openwrt/profiles/tenda-be12-pro.conf` (for once `tenda_be12-pro` enters a stable release).
    - Trigger manually via `workflow_dispatch` with `openwrt_version` and
      `profile_file`.

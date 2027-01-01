@@ -10,7 +10,7 @@ on:
       profile_file:
         description: OpenWrt ImageBuilder profile path in this repository
         required: true
-        default: openwrt/profiles/tenda-be12-pro.conf
+        default: openwrt/profiles/glinet-gl-mt6000.conf
       lan_ip:
         description: Default LAN IP address
         required: true
@@ -26,7 +26,7 @@ permissions:
   packages: read
 
 concurrency:
-  group: openwrt-release-${{ github.event.inputs.openwrt_version || '25.12.7' }}-${{ github.event.inputs.profile_file || 'openwrt/profiles/tenda-be12-pro.conf' }}
+  group: openwrt-release-${{ github.event.inputs.openwrt_version || '25.12.7' }}-${{ github.event.inputs.profile_file || 'openwrt/profiles/glinet-gl-mt6000.conf' }}
   cancel-in-progress: false
 
 env:
@@ -41,7 +41,7 @@ jobs:
 
     env:
       OPENWRT_VERSION: ${{ github.event.inputs.openwrt_version || '25.12.7' }}
-      PROFILE_FILE: ${{ github.event.inputs.profile_file || 'openwrt/profiles/tenda-be12-pro.conf' }}
+      PROFILE_FILE: ${{ github.event.inputs.profile_file || 'openwrt/profiles/glinet-gl-mt6000.conf' }}
       LAN_IP: ${{ github.event.inputs.lan_ip || '192.168.31.1' }}
       WORK_DIR: ${{ github.workspace }}/openwrt-release-work
 
@@ -61,47 +61,47 @@ jobs:
           PACKAGES_FLAT="$(echo "$PACKAGES" | xargs)"
           SDK_IMAGE="ghcr.io/openwrt/sdk:${TARGET}-${SUBTARGET}-${OPENWRT_VERSION}"
           IB_IMAGE="ghcr.io/openwrt/imagebuilder:${TARGET}-${SUBTARGET}-${OPENWRT_VERSION}"
+          PROFILE_HASH="$(sha256sum "$GITHUB_WORKSPACE/$PROFILE_FILE" | awk '{print $1}')"
 
           {
             echo "TARGET=${TARGET}"
             echo "SUBTARGET=${SUBTARGET}"
             echo "PROFILE=${PROFILE}"
-            echo "RUST_TARGET=${RUST_TARGET}"
+            echo "TARGET_TRIPLE=${RUST_TARGET}"
             echo "PACKAGES=${PACKAGES_FLAT}"
             echo "SDK_IMAGE=${SDK_IMAGE}"
             echo "IB_IMAGE=${IB_IMAGE}"
+            echo "PROFILE_HASH=${PROFILE_HASH}"
           } >> "$GITHUB_ENV"
 
-          echo "rust_target=${RUST_TARGET}" >> "$GITHUB_OUTPUT"
+          echo "target_triple=${RUST_TARGET}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ steps.profile.outputs.rust_target }}
+          targets: ${{ steps.profile.outputs.target_triple }}
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "build-${{ steps.profile.outputs.rust_target }}"
+          shared-key: "build-${{ steps.profile.outputs.target_triple }}"
 
-      - name: Build iptv-rs binary
+      - name: Build iptv-rs and pull ghcr.io builder images
         shell: bash
         run: |
           set -euo pipefail
+          docker pull -q "$SDK_IMAGE" &
+          PID_SDK=$!
+          docker pull -q "$IB_IMAGE" &
+          PID_IB=$!
+
           HOST_TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"
           RUST_LLD="$(rustc --print sysroot)/lib/rustlib/${HOST_TRIPLE}/bin/rust-lld"
-          export RUSTFLAGS="-C linker-flavor=ld.lld -C linker=${RUST_LLD}"
-          cargo build --release --locked --target "$RUST_TARGET"
+          RUSTFLAGS="-C linker-flavor=ld.lld -C linker=${RUST_LLD}" \
+            cargo build --release --locked --target "$TARGET_TRIPLE"
 
-      - name: Pull official OpenWrt SDK and ImageBuilder images from ghcr.io
-        shell: bash
-        run: |
-          set -euo pipefail
-          docker pull "$SDK_IMAGE" &
-          PID_SDK=$!
-          docker pull "$IB_IMAGE" &
-          PID_IB=$!
-          wait "$PID_SDK" "$PID_IB"
+          wait "$PID_SDK"
+          wait "$PID_IB"
 
       - name: Build iptv and luci-app-iptv packages with SDK container
         shell: bash
@@ -112,12 +112,17 @@ jobs:
 
           docker run --rm \
             -v "$GITHUB_WORKSPACE/openwrt:/work/openwrt:ro" \
-            -v "$GITHUB_WORKSPACE/target/${RUST_TARGET}/release/iptv-rs:/work/iptv-rs:ro" \
+            -v "$GITHUB_WORKSPACE/target/${TARGET_TRIPLE}/release/iptv-rs:/work/iptv-rs:ro" \
             -v "$GITHUB_WORKSPACE/LICENSE:/work/LICENSE:ro" \
             -v "$WORK_DIR/sdk-out:/work/out" \
             "$SDK_IMAGE" \
             bash -euo pipefail -c '
               [ ! -f ./Makefile ] && ./setup.sh
+              if [ -f feeds.conf.default ]; then
+                sed -e "s|https://git.openwrt.org/feed/|https://github.com/openwrt/|g" \
+                    -e "s|https://git.openwrt.org/project/|https://github.com/openwrt/|g" \
+                    feeds.conf.default > feeds.conf
+              fi
               ./scripts/feeds update luci
               rm -rf package/iptv package/luci-app-iptv
               cp -a /work/openwrt/iptv package/iptv
@@ -151,12 +156,34 @@ jobs:
               ls -la /work/out/packages /work/out/keys
             '
 
+      - name: Restore ImageBuilder package cache
+        id: ib_dl_cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.WORK_DIR }}/ib-dl
+          key: openwrt-release-dl-${{ env.OPENWRT_VERSION }}-${{ env.TARGET }}-${{ env.SUBTARGET }}-${{ hashFiles(env.PROFILE_FILE) }}
+          restore-keys: |
+            openwrt-release-dl-${{ env.OPENWRT_VERSION }}-${{ env.TARGET }}-${{ env.SUBTARGET }}-
+
       - name: Build firmware with ImageBuilder container
+        id: ib_build
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$WORK_DIR/ib-files/etc/uci-defaults" "$WORK_DIR/ib-out"
-          chmod 777 "$WORK_DIR/ib-out"
+          mkdir -p "$WORK_DIR/ib-dl" "$WORK_DIR/ib-files/etc/uci-defaults" "$WORK_DIR/ib-out"
+          chmod -R 777 "$WORK_DIR/ib-dl" "$WORK_DIR/ib-out"
+
+          IB_DL_BEFORE="$(find "$WORK_DIR/ib-dl" -type f -printf '%P:%s\n' 2>/dev/null | LC_ALL=C sort | sha256sum | awk '{print $1}')"
+
+          MIRROR_CANDIDATE="https://mirror.math.princeton.edu/pub/openwrt"
+          if curl -fsSI --http1.1 --max-time 4 \
+            "${MIRROR_CANDIDATE}/releases/${OPENWRT_VERSION}/targets/${TARGET}/${SUBTARGET}/profiles.json" \
+            >/dev/null 2>&1; then
+            OPENWRT_MIRROR="$MIRROR_CANDIDATE"
+          else
+            OPENWRT_MIRROR="https://downloads.cdn.openwrt.org"
+          fi
+          echo "Selected OpenWrt mirror: ${OPENWRT_MIRROR}"
 
           cat > "$WORK_DIR/ib-files/etc/uci-defaults/99-set-lan-ip" <<EOF
           #!/bin/sh
@@ -173,12 +200,22 @@ jobs:
           docker run --rm \
             -e PROFILE="$PROFILE" \
             -e PACKAGES="$PACKAGES" \
+            -e OPENWRT_MIRROR="$OPENWRT_MIRROR" \
             -v "$WORK_DIR/sdk-out:/work/sdk-out:ro" \
             -v "$WORK_DIR/ib-files:/work/files:ro" \
+            -v "$WORK_DIR/ib-dl:/builder/dl" \
             -v "$WORK_DIR/ib-out:/work/out" \
             "$IB_IMAGE" \
             bash -euo pipefail -c '
               [ ! -f ./Makefile ] && ./setup.sh
+              for repo_file in repositories repositories.conf; do
+                if [ -f "$repo_file" ]; then
+                  sed -i \
+                    -e "s|https://downloads.openwrt.org|${OPENWRT_MIRROR}|g" \
+                    -e "s|https://downloads.cdn.openwrt.org|${OPENWRT_MIRROR}|g" \
+                    "$repo_file"
+                fi
+              done
               mkdir -p packages keys
               cp -a /work/sdk-out/packages/. packages/
               if [ -d /work/sdk-out/keys ] && [ -n "$(ls -A /work/sdk-out/keys)" ]; then
@@ -188,6 +225,22 @@ jobs:
               cp -r bin/targets/* /work/out/
             '
 
+          IB_DL_AFTER="$(find "$WORK_DIR/ib-dl" -type f -printf '%P:%s\n' 2>/dev/null | LC_ALL=C sort | sha256sum | awk '{print $1}')"
+          echo "ib_dl_before=${IB_DL_BEFORE} ib_dl_after=${IB_DL_AFTER}"
+          echo "dl_hash=${IB_DL_AFTER}" >> "$GITHUB_OUTPUT"
+          if [ "$IB_DL_AFTER" != "$IB_DL_BEFORE" ]; then
+            echo "dl_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "dl_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save ImageBuilder package cache
+        if: steps.ib_build.outputs.dl_changed == 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.WORK_DIR }}/ib-dl
+          key: openwrt-release-dl-${{ env.OPENWRT_VERSION }}-${{ env.TARGET }}-${{ env.SUBTARGET }}-${{ steps.ib_build.outputs.dl_hash }}
+
       - name: Collect artifacts
         shell: bash
         run: |
@@ -195,8 +248,13 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/openwrt-artifacts/targets" "$GITHUB_WORKSPACE/openwrt-artifacts/packages"
           rsync -a "$WORK_DIR/ib-out/" "$GITHUB_WORKSPACE/openwrt-artifacts/targets/"
           rsync -a "$WORK_DIR/sdk-out/packages/" "$GITHUB_WORKSPACE/openwrt-artifacts/packages/"
-          tar -C "$GITHUB_WORKSPACE/openwrt-artifacts" -czf "$GITHUB_WORKSPACE/openwrt-targets.tar.gz" targets
-          tar -C "$GITHUB_WORKSPACE/openwrt-artifacts" -czf "$GITHUB_WORKSPACE/openwrt-packages.tar.gz" packages
+          if command -v pigz >/dev/null 2>&1; then
+            COMPRESS_ARGS=(-I pigz)
+          else
+            COMPRESS_ARGS=(-z)
+          fi
+          tar -C "$GITHUB_WORKSPACE/openwrt-artifacts" "${COMPRESS_ARGS[@]}" -cf "$GITHUB_WORKSPACE/openwrt-targets.tar.gz" targets
+          tar -C "$GITHUB_WORKSPACE/openwrt-artifacts" "${COMPRESS_ARGS[@]}" -cf "$GITHUB_WORKSPACE/openwrt-packages.tar.gz" packages
 
       - name: Upload OpenWrt artifacts
         uses: actions/upload-artifact@v7
