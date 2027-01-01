@@ -6,14 +6,14 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
-      openwrt_version:
-        description: OpenWrt version (snapshot or release version, e.g. 25.12.4)
+      openwrt_ref:
+        description: OpenWrt git branch or tag (e.g. main, openwrt-25.12)
         required: true
-        default: snapshot
-      profile_file:
-        description: OpenWrt ImageBuilder profile path in this repository
+        default: main
+      config_file:
+        description: OpenWrt .config path in this repository
         required: true
-        default: openwrt/profiles/tenda-be12-pro.conf
+        default: openwrt/configs/mediatek-filogic-snapshot.config
       lan_ip:
         description: Default LAN IP address
         required: true
@@ -28,7 +28,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: openwrt-snapshot-${{ github.event.inputs.openwrt_version || 'snapshot' }}-${{ github.event.inputs.profile_file || 'openwrt/profiles/tenda-be12-pro.conf' }}
+  group: openwrt-snapshot-${{ github.event.inputs.openwrt_ref || 'main' }}-${{ github.event.inputs.config_file || 'openwrt/configs/mediatek-filogic-snapshot.config' }}
   cancel-in-progress: false
 
 env:
@@ -37,56 +37,62 @@ env:
 
 jobs:
   build:
-    name: Build OpenWrt firmware (ImageBuilder)
+    name: Build OpenWrt snapshot (source)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 360
 
     env:
-      OPENWRT_VERSION: ${{ github.event.inputs.openwrt_version || 'snapshot' }}
-      PROFILE_FILE: ${{ github.event.inputs.profile_file || 'openwrt/profiles/tenda-be12-pro.conf' }}
+      OPENWRT_REF: ${{ github.event.inputs.openwrt_ref || 'main' }}
+      CONFIG_FILE: ${{ github.event.inputs.config_file || 'openwrt/configs/mediatek-filogic-snapshot.config' }}
       LAN_IP: ${{ github.event.inputs.lan_ip || '192.168.31.1' }}
-      WORK_DIR: ${{ github.workspace }}/openwrt-work
+      OPENWRT_DIR: ${{ github.workspace }}/openwrt-src
+      CCACHE_DIR: ${{ github.workspace }}/openwrt-src/.ccache
+      CCACHE_MAXSIZE: 1.5G
+      CCACHE_COMPRESS: "1"
+      CCACHE_COMPRESSLEVEL: "6"
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros
 
     steps:
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h
+
       - name: Checkout iptv-rs
         uses: actions/checkout@v7
 
-      - name: Load OpenWrt profile
-        id: profile
+      - name: Detect Rust target from OpenWrt config
+        id: target_info
         shell: bash
         run: |
           set -euo pipefail
-          test -f "$GITHUB_WORKSPACE/$PROFILE_FILE"
-          # shellcheck disable=SC1090
-          source "$GITHUB_WORKSPACE/$PROFILE_FILE"
-
-          PACKAGES_FLAT="$(echo "$PACKAGES" | xargs)"
-          if [ "$OPENWRT_VERSION" = "snapshot" ]; then
-            OPENWRT_BASE_URL="https://downloads.openwrt.org/snapshots/targets/${TARGET}/${SUBTARGET}"
-          else
-            OPENWRT_BASE_URL="https://downloads.openwrt.org/releases/${OPENWRT_VERSION}/targets/${TARGET}/${SUBTARGET}"
-          fi
-
+          test -f "$GITHUB_WORKSPACE/$CONFIG_FILE"
+          ARCH="$(sed -n 's/^CONFIG_ARCH="\([^"]*\)"$/\1/p' "$GITHUB_WORKSPACE/$CONFIG_FILE" | head -n 1)"
+          BOARD="$(sed -n 's/^CONFIG_TARGET_BOARD="\([^"]*\)"$/\1/p' "$GITHUB_WORKSPACE/$CONFIG_FILE" | head -n 1)"
+          SUBTARGET="$(sed -n 's/^CONFIG_TARGET_SUBTARGET="\([^"]*\)"$/\1/p' "$GITHUB_WORKSPACE/$CONFIG_FILE" | head -n 1)"
+          case "$ARCH" in
+            aarch64) RUST_TARGET="aarch64-unknown-linux-musl" ;;
+            x86_64)  RUST_TARGET="x86_64-unknown-linux-musl" ;;
+            *)
+              echo "Unsupported CONFIG_ARCH: ${ARCH}" >&2
+              exit 1
+              ;;
+          esac
           {
-            echo "TARGET=${TARGET}"
-            echo "SUBTARGET=${SUBTARGET}"
-            echo "PROFILE=${PROFILE}"
             echo "RUST_TARGET=${RUST_TARGET}"
-            echo "PACKAGES=${PACKAGES_FLAT}"
-            echo "OPENWRT_BASE_URL=${OPENWRT_BASE_URL}"
+            echo "TARGET_KEY=${BOARD:-unknown}-${SUBTARGET:-unknown}-${ARCH}"
           } >> "$GITHUB_ENV"
-
           echo "rust_target=${RUST_TARGET}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ steps.profile.outputs.rust_target }}
+          targets: ${{ steps.target_info.outputs.rust_target }}
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "build-${{ steps.profile.outputs.rust_target }}"
+          shared-key: "build-${{ steps.target_info.outputs.rust_target }}"
 
       - name: Build iptv-rs binary
         shell: bash
@@ -97,182 +103,90 @@ jobs:
           export RUSTFLAGS="-C linker-flavor=ld.lld -C linker=${RUST_LLD}"
           cargo build --release --locked --target "$RUST_TARGET"
 
-      - name: Install OpenWrt SDK and ImageBuilder dependencies
+      - name: Install OpenWrt build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            aria2 build-essential curl file gawk gettext git libncurses-dev \
-            libssl-dev pigz python3 rsync unzip wget xz-utils zlib1g-dev zstd
+            bc binutils-gold bison build-essential ccache clang curl ecj \
+            fastjar file flex g++ gawk gcc-multilib gettext git help2man \
+            libbsd-dev libelf-dev liblzma-dev libncurses-dev libssl-dev \
+            meson mold mtd-utils ninja-build pbzip2 pigz pkg-config \
+            python3-dev python3-setuptools rsync subversion swig texinfo \
+            time u-boot-tools unzip wget xsltproc xxd zlib1g-dev zstd
 
-      - name: Resolve OpenWrt SDK and ImageBuilder checksums
-        id: openwrt_meta
+      - name: Clone OpenWrt source from GitHub
+        id: openwrt_src
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$WORK_DIR/downloads"
+          git clone --depth 1 --branch "$OPENWRT_REF" https://github.com/openwrt/openwrt.git "$OPENWRT_DIR"
+          TOOLS_HASH="$(git -C "$OPENWRT_DIR" rev-parse HEAD:tools HEAD:toolchain | sha256sum | awk '{print $1}')"
+          echo "tools_hash=${TOOLS_HASH}" >> "$GITHUB_OUTPUT"
 
-          # Fetch the small directory index (~300 KB) over HTTP/1.1 instead of the
-          # ~31 MB snapshot sha256sums file, which frequently triggers HTTP/2
-          # PROTOCOL_ERROR (curl exit 92) on downloads.openwrt.org.
-          curl -fsSL --http1.1 --retry 5 --retry-all-errors --retry-delay 5 \
-            --connect-timeout 20 --max-time 60 \
-            "${OPENWRT_BASE_URL}/" -o "$WORK_DIR/downloads/index.html"
-
-          eval "$(python3 - "$WORK_DIR/downloads/index.html" <<'PY'
-          import re, shlex, sys
-
-          html = open(sys.argv[1], encoding="utf-8", errors="replace").read()
-
-          def find_entry(prefix):
-              pat = re.compile(
-                  rf'href="({prefix}[^"]*\.Linux-x86_64\.tar\.(?:zst|xz))"[^<]*</a></td>\s*'
-                  rf'<td[^>]*class="sh"[^>]*title="([0-9a-f]{{64}})"'
-              )
-              m = pat.search(html)
-              return (m.group(1), m.group(2)) if m else ("", "")
-
-          sdk_file, sdk_sha = find_entry("openwrt-sdk-")
-          ib_file, ib_sha = find_entry("openwrt-imagebuilder-")
-          print(f"SDK_FILE={shlex.quote(sdk_file)}")
-          print(f"SDK_SHA={shlex.quote(sdk_sha)}")
-          print(f"IB_FILE={shlex.quote(ib_file)}")
-          print(f"IB_SHA={shlex.quote(ib_sha)}")
-          PY
-          )"
-
-          if [ -z "$SDK_FILE" ] || [ -z "$SDK_SHA" ] || [ -z "$IB_FILE" ] || [ -z "$IB_SHA" ]; then
-            echo "Directory index did not include checksums; falling back to sha256sums..."
-            curl -fsSL --http1.1 --retry 5 --retry-all-errors --retry-delay 5 \
-              --connect-timeout 20 --max-time 180 \
-              "${OPENWRT_BASE_URL}/sha256sums" -o "$WORK_DIR/downloads/sha256sums"
-
-            SDK_LINE="$(grep -E '\*openwrt-sdk-.*\.Linux-x86_64\.tar\.(zst|xz)$' "$WORK_DIR/downloads/sha256sums" | head -n 1)"
-            IB_LINE="$(grep -E '\*openwrt-imagebuilder-.*\.Linux-x86_64\.tar\.(zst|xz)$' "$WORK_DIR/downloads/sha256sums" | head -n 1)"
-            test -n "$SDK_LINE"
-            test -n "$IB_LINE"
-
-            SDK_SHA="${SDK_LINE%% *}"
-            IB_SHA="${IB_LINE%% *}"
-            SDK_FILE="${SDK_LINE#*\*}"
-            IB_FILE="${IB_LINE#*\*}"
-          else
-            SDK_LINE="${SDK_SHA} *${SDK_FILE}"
-            IB_LINE="${IB_SHA} *${IB_FILE}"
-          fi
-
-          {
-            echo "SDK_LINE=${SDK_LINE}"
-            echo "IB_LINE=${IB_LINE}"
-            echo "SDK_FILE=${SDK_FILE}"
-            echo "IB_FILE=${IB_FILE}"
-          } >> "$GITHUB_ENV"
-
-          {
-            echo "sdk_sha=${SDK_SHA}"
-            echo "ib_sha=${IB_SHA}"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Cache OpenWrt SDK and ImageBuilder archives
-        id: openwrt_cache
+      - name: Cache OpenWrt tools and toolchain
+        id: toolchain_cache
         uses: actions/cache@v5
         with:
           path: |
-            ${{ env.WORK_DIR }}/downloads/${{ env.SDK_FILE }}
-            ${{ env.WORK_DIR }}/downloads/${{ env.IB_FILE }}
-          key: openwrt-archives-${{ env.TARGET }}-${{ env.SUBTARGET }}-${{ steps.openwrt_meta.outputs.sdk_sha }}-${{ steps.openwrt_meta.outputs.ib_sha }}
+            ${{ env.OPENWRT_DIR }}/staging_dir/host
+            ${{ env.OPENWRT_DIR }}/staging_dir/hostpkg
+            ${{ env.OPENWRT_DIR }}/staging_dir/toolchain-*
+          key: openwrt-toolchain-${{ env.OPENWRT_REF }}-${{ env.TARGET_KEY }}-${{ steps.openwrt_src.outputs.tools_hash }}
+          restore-keys: |
+            openwrt-toolchain-${{ env.OPENWRT_REF }}-${{ env.TARGET_KEY }}-
 
-      - name: Download and extract OpenWrt SDK and ImageBuilder
-        shell: bash
+      - name: Cache OpenWrt downloads
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.OPENWRT_DIR }}/dl
+          key: openwrt-dl-${{ env.OPENWRT_REF }}-${{ hashFiles(env.CONFIG_FILE) }}-${{ github.run_id }}
+          restore-keys: |
+            openwrt-dl-${{ env.OPENWRT_REF }}-${{ hashFiles(env.CONFIG_FILE) }}-
+            openwrt-dl-${{ env.OPENWRT_REF }}-
+
+      - name: Cache OpenWrt ccache
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: openwrt-ccache-${{ env.OPENWRT_REF }}-${{ env.TARGET_KEY }}-${{ hashFiles(env.CONFIG_FILE) }}-${{ github.run_id }}
+          restore-keys: |
+            openwrt-ccache-${{ env.OPENWRT_REF }}-${{ env.TARGET_KEY }}-${{ hashFiles(env.CONFIG_FILE) }}-
+            openwrt-ccache-${{ env.OPENWRT_REF }}-${{ env.TARGET_KEY }}-
+
+      - name: Configure ccache
         run: |
-          set -euo pipefail
-          mkdir -p "$WORK_DIR/downloads" "$WORK_DIR/sdk" "$WORK_DIR/imagebuilder"
-          cd "$WORK_DIR/downloads"
+          mkdir -p "$CCACHE_DIR"
+          ccache -M "$CCACHE_MAXSIZE"
+          ccache -z
 
-          if [ "${{ steps.openwrt_cache.outputs.cache-hit }}" != "true" ]; then
-            echo "Downloading SDK (${SDK_FILE}) and ImageBuilder (${IB_FILE}) in parallel..."
-            printf '%s\n  out=%s\n%s\n  out=%s\n' \
-              "${OPENWRT_BASE_URL}/${SDK_FILE}" "${SDK_FILE}" \
-              "${OPENWRT_BASE_URL}/${IB_FILE}" "${IB_FILE}" | \
-              aria2c --console-log-level=warn --summary-interval=0 \
-                -x 4 -s 4 -k 4M -j 2 --connect-timeout=20 --timeout=60 \
-                --max-tries=10 --retry-wait=5 \
-                --auto-file-renaming=false --allow-overwrite=true \
-                -i - || {
-              echo "aria2c failed; resuming with curl over HTTP/1.1..."
-              curl -fsSL --http1.1 -C - --retry 10 --retry-all-errors --retry-delay 5 \
-                --connect-timeout 20 "${OPENWRT_BASE_URL}/${SDK_FILE}" -o "${SDK_FILE}"
-              curl -fsSL --http1.1 -C - --retry 10 --retry-all-errors --retry-delay 5 \
-                --connect-timeout 20 "${OPENWRT_BASE_URL}/${IB_FILE}" -o "${IB_FILE}"
-            }
-          else
-            echo "Using cached SDK (${SDK_FILE}) and ImageBuilder (${IB_FILE})"
-          fi
-
-          printf '%s\n%s\n' "$SDK_LINE" "$IB_LINE" | sha256sum -c -
-
-          tar --auto-compress -xf "$SDK_FILE" -C "$WORK_DIR/sdk" --strip-components=1 &
-          PID_SDK=$!
-          tar --auto-compress -xf "$IB_FILE" -C "$WORK_DIR/imagebuilder" --strip-components=1 &
-          PID_IB=$!
-          wait "$PID_SDK" "$PID_IB"
-
-      - name: Build iptv and luci-app-iptv packages with SDK
-        working-directory: ${{ env.WORK_DIR }}/sdk
-        shell: bash
+      - name: Update and install OpenWrt feeds
+        working-directory: ${{ env.OPENWRT_DIR }}
         run: |
-          set -euo pipefail
-          ./scripts/feeds update luci
-          rm -rf package/iptv package/luci-app-iptv
-          cp -a "$GITHUB_WORKSPACE/openwrt/iptv" package/iptv
-          cp -a "$GITHUB_WORKSPACE/openwrt/luci-app-iptv" package/luci-app-iptv
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Import IPTV OpenWrt packages
+        run: |
+          mkdir -p "$OPENWRT_DIR/package/iptv"
+          cp -a "$GITHUB_WORKSPACE/openwrt/iptv" "$OPENWRT_DIR/package/iptv/"
+          cp -a "$GITHUB_WORKSPACE/openwrt/luci-app-iptv" "$OPENWRT_DIR/package/iptv/"
+
+      - name: Apply OpenWrt config
+        working-directory: ${{ env.OPENWRT_DIR }}
+        run: |
+          cp "$GITHUB_WORKSPACE/$CONFIG_FILE" .config
+          cat >> .config <<'EOF'
+          CONFIG_DEVEL=y
+          CONFIG_CCACHE=y
+          CONFIG_PACKAGE_iptv=y
+          CONFIG_PACKAGE_luci-app-iptv=y
+          EOF
           make defconfig
 
-          IPTV_BIN="$GITHUB_WORKSPACE/target/${RUST_TARGET}/release/iptv-rs"
-          IPTV_LICENSE="$GITHUB_WORKSPACE/LICENSE"
-          export IPTV_LOCAL_BIN="$IPTV_BIN"
-          export IPTV_LOCAL_LICENSE="$IPTV_LICENSE"
-
-          make package/iptv/compile \
-            IPTV_LOCAL_BIN="$IPTV_BIN" \
-            IPTV_LOCAL_LICENSE="$IPTV_LICENSE" \
-            -j"$(nproc)" || \
-          make package/iptv/compile \
-            IPTV_LOCAL_BIN="$IPTV_BIN" \
-            IPTV_LOCAL_LICENSE="$IPTV_LICENSE" \
-            -j1 V=s
-
-          make package/luci-app-iptv/compile \
-            IPTV_LOCAL_BIN="$IPTV_BIN" \
-            IPTV_LOCAL_LICENSE="$IPTV_LICENSE" \
-            -j"$(nproc)" || \
-          make package/luci-app-iptv/compile \
-            IPTV_LOCAL_BIN="$IPTV_BIN" \
-            IPTV_LOCAL_LICENSE="$IPTV_LICENSE" \
-            -j1 V=s
-
-      - name: Prepare local packages and first-boot files
-        shell: bash
+      - name: Add first-boot LAN IP override
         run: |
-          set -euo pipefail
-          IB_DIR="$WORK_DIR/imagebuilder"
-          SDK_DIR="$WORK_DIR/sdk"
-
-          mkdir -p "$IB_DIR/packages" "$IB_DIR/keys" "$IB_DIR/files/etc/uci-defaults"
-
-          find "$SDK_DIR/bin/packages" -type f \
-            \( -name 'iptv-*.apk' -o -name 'luci-app-iptv-*.apk' -o -name 'iptv_*.ipk' -o -name 'luci-app-iptv_*.ipk' \) \
-            -exec cp -a {} "$IB_DIR/packages/" \;
-
-          ls -la "$IB_DIR/packages"
-
-          if [ -f "$SDK_DIR/public-key.pem" ]; then
-            cp -a "$SDK_DIR/public-key.pem" "$IB_DIR/keys/local-sdk.pem"
-          fi
-          if [ -f "$SDK_DIR/key-build.pub" ]; then
-            cp -a "$SDK_DIR/key-build.pub" "$IB_DIR/keys/"
-          fi
-
-          cat > "$IB_DIR/files/etc/uci-defaults/99-set-lan-ip" <<EOF
+          mkdir -p "$OPENWRT_DIR/files/etc/uci-defaults"
+          cat > "$OPENWRT_DIR/files/etc/uci-defaults/99-set-lan-ip" <<EOF
           #!/bin/sh
 
           uci set network.lan.ipaddr='$LAN_IP'
@@ -281,26 +195,54 @@ jobs:
 
           exit 0
           EOF
-          chmod +x "$IB_DIR/files/etc/uci-defaults/99-set-lan-ip"
+          chmod +x "$OPENWRT_DIR/files/etc/uci-defaults/99-set-lan-ip"
 
-      - name: Build firmware with ImageBuilder
-        working-directory: ${{ env.WORK_DIR }}/imagebuilder
+      - name: Download sources
+        working-directory: ${{ env.OPENWRT_DIR }}
         shell: bash
         run: |
           set -euo pipefail
-          make image \
-            PROFILE="$PROFILE" \
-            PACKAGES="$PACKAGES" \
-            FILES="$WORK_DIR/imagebuilder/files"
+          IPTV_BIN="$GITHUB_WORKSPACE/target/${RUST_TARGET}/release/iptv-rs"
+          make download -j"$(nproc)" \
+            IPTV_LOCAL_BIN="$IPTV_BIN" \
+            IPTV_LOCAL_LICENSE="$GITHUB_WORKSPACE/LICENSE" || \
+          make download -j1 V=s \
+            IPTV_LOCAL_BIN="$IPTV_BIN" \
+            IPTV_LOCAL_LICENSE="$GITHUB_WORKSPACE/LICENSE"
+
+      - name: Build tools and toolchain
+        if: steps.toolchain_cache.outputs.cache-hit != 'true'
+        working-directory: ${{ env.OPENWRT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          make tools/install -j"$(nproc)" || make tools/install -j1 V=s
+          make toolchain/install -j"$(nproc)" || make toolchain/install -j1 V=s
+
+      - name: Build firmware and packages
+        working-directory: ${{ env.OPENWRT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          IPTV_BIN="$GITHUB_WORKSPACE/target/${RUST_TARGET}/release/iptv-rs"
+          make -j"$(nproc)" \
+            IPTV_LOCAL_BIN="$IPTV_BIN" \
+            IPTV_LOCAL_LICENSE="$GITHUB_WORKSPACE/LICENSE" || \
+          make -j1 V=s \
+            IPTV_LOCAL_BIN="$IPTV_BIN" \
+            IPTV_LOCAL_LICENSE="$GITHUB_WORKSPACE/LICENSE"
+
+      - name: Show ccache statistics
+        if: always()
+        run: ccache -s
 
       - name: Collect artifacts
         shell: bash
         run: |
           set -euo pipefail
-          IB_DIR="$WORK_DIR/imagebuilder"
-          mkdir -p "$GITHUB_WORKSPACE/openwrt-artifacts/targets" "$GITHUB_WORKSPACE/openwrt-artifacts/packages"
-          rsync -a "$IB_DIR/bin/targets/" "$GITHUB_WORKSPACE/openwrt-artifacts/targets/"
-          rsync -a "$IB_DIR/packages/" "$GITHUB_WORKSPACE/openwrt-artifacts/packages/"
+          mkdir -p "$GITHUB_WORKSPACE/openwrt-artifacts"
+          rsync -a "$OPENWRT_DIR/bin/targets/" "$GITHUB_WORKSPACE/openwrt-artifacts/targets/"
+          rsync -a "$OPENWRT_DIR/bin/packages/" "$GITHUB_WORKSPACE/openwrt-artifacts/packages/"
           tar -C "$GITHUB_WORKSPACE/openwrt-artifacts" -I pigz -cf "$GITHUB_WORKSPACE/openwrt-targets.tar.gz" targets
           tar -C "$GITHUB_WORKSPACE/openwrt-artifacts" -I pigz -cf "$GITHUB_WORKSPACE/openwrt-packages.tar.gz" packages
 
@@ -316,7 +258,7 @@ jobs:
       - name: Prepare release tag
         if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release == 'true' }}
         run: |
-          echo "RELEASE_TAG=openwrt-${OPENWRT_VERSION}-$(date -u +%Y%m%d)-${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=openwrt-snapshot-$(date -u +%Y%m%d)-${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
 
       - name: Publish GitHub release
         if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release == 'true' }}

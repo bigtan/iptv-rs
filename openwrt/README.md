@@ -27,8 +27,8 @@ Package layout
 
 - `iptv/`: daemon binary package, default UCI config, and procd init script.
 - `luci-app-iptv/`: LuCI UI package depending on the daemon package.
-- `profiles/`: OpenWrt ImageBuilder device/package profiles (used by GitHub Actions).
-- `configs/`: legacy full-buildroot OpenWrt `.config` files.
+- `configs/`: full-buildroot OpenWrt `.config` files (used by `OpenWrt Snapshot`).
+- `profiles/`: OpenWrt ImageBuilder device/package profiles (used by `OpenWrt Release`).
 
 Expected feed usage
 -------------------
@@ -66,30 +66,23 @@ make package/iptv/compile package/luci-app-iptv/compile \
 GitHub Actions firmware builds
 ------------------------------
 
-The `OpenWrt Snapshot` workflow builds `iptv-rs` directly from the current
-repository (sharing the Rust build cache), packages `iptv` and `luci-app-iptv`
-with the official OpenWrt SDK, and assembles firmware with the official OpenWrt
-ImageBuilder instead of compiling OpenWrt from source.
+Two workflows are provided:
 
-The default ImageBuilder profile is:
+1. **`OpenWrt Snapshot`** (`.github/workflows/openwrt-snapshot.yml`):
+   - Builds OpenWrt `main` (snapshot) directly from the GitHub source repository
+     using `openwrt/configs/mediatek-filogic-snapshot.config`, avoiding slow
+     upstream snapshot tarball downloads.
+   - Compiles `iptv-rs` locally (sharing the Rust build cache) and injects it
+     via `IPTV_LOCAL_BIN`.
+   - Uses 3-tier OpenWrt caching (`staging_dir/host*` + `toolchain-*`, `dl/`,
+     and `ccache`) to accelerate rebuilds.
+   - Triggers on `v*` tag pushes and manual `workflow_dispatch`.
 
-```text
-openwrt/profiles/tenda-be12-pro.conf
-```
-
-Edit `PACKAGES` in the profile file to add packages (`pkg-name`) or remove
-unwanted default packages (`-pkg-name`).
-
-When running the workflow manually, set:
-
-```text
-openwrt_version = snapshot
-profile_file = openwrt/profiles/tenda-be12-pro.conf
-```
-
-or target a fixed OpenWrt release version, for example:
-
-```text
-openwrt_version = 25.12.4
-profile_file = openwrt/profiles/tenda-be12-pro.conf
-```
+2. **`OpenWrt Release`** (`.github/workflows/openwrt-release.yml`):
+   - Builds firmware for official OpenWrt releases (e.g. `25.12.7`) using
+     official pre-baked `ghcr.io/openwrt/sdk` and `ghcr.io/openwrt/imagebuilder`
+     containers over GitHub's internal network.
+   - Uses concise ImageBuilder profile files under `openwrt/profiles/` (edit
+     `PACKAGES` to add `pkg-name` or remove `-pkg-name`).
+   - Trigger manually via `workflow_dispatch` with `openwrt_version` and
+     `profile_file`.

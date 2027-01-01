@@ -1,0 +1,223 @@
+name: OpenWrt Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      openwrt_version:
+        description: OpenWrt release version on ghcr.io (e.g. 25.12.7)
+        required: true
+        default: 25.12.7
+      profile_file:
+        description: OpenWrt ImageBuilder profile path in this repository
+        required: true
+        default: openwrt/profiles/tenda-be12-pro.conf
+      lan_ip:
+        description: Default LAN IP address
+        required: true
+        default: 192.168.31.1
+      publish_release:
+        description: Publish firmware files to a GitHub release
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  packages: read
+
+concurrency:
+  group: openwrt-release-${{ github.event.inputs.openwrt_version || '25.12.7' }}-${{ github.event.inputs.profile_file || 'openwrt/profiles/tenda-be12-pro.conf' }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: Build OpenWrt release (ghcr.io)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    env:
+      OPENWRT_VERSION: ${{ github.event.inputs.openwrt_version || '25.12.7' }}
+      PROFILE_FILE: ${{ github.event.inputs.profile_file || 'openwrt/profiles/tenda-be12-pro.conf' }}
+      LAN_IP: ${{ github.event.inputs.lan_ip || '192.168.31.1' }}
+      WORK_DIR: ${{ github.workspace }}/openwrt-release-work
+
+    steps:
+      - name: Checkout iptv-rs
+        uses: actions/checkout@v7
+
+      - name: Load OpenWrt profile
+        id: profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "$GITHUB_WORKSPACE/$PROFILE_FILE"
+          # shellcheck disable=SC1090
+          source "$GITHUB_WORKSPACE/$PROFILE_FILE"
+
+          PACKAGES_FLAT="$(echo "$PACKAGES" | xargs)"
+          SDK_IMAGE="ghcr.io/openwrt/sdk:${TARGET}-${SUBTARGET}-${OPENWRT_VERSION}"
+          IB_IMAGE="ghcr.io/openwrt/imagebuilder:${TARGET}-${SUBTARGET}-${OPENWRT_VERSION}"
+
+          {
+            echo "TARGET=${TARGET}"
+            echo "SUBTARGET=${SUBTARGET}"
+            echo "PROFILE=${PROFILE}"
+            echo "RUST_TARGET=${RUST_TARGET}"
+            echo "PACKAGES=${PACKAGES_FLAT}"
+            echo "SDK_IMAGE=${SDK_IMAGE}"
+            echo "IB_IMAGE=${IB_IMAGE}"
+          } >> "$GITHUB_ENV"
+
+          echo "rust_target=${RUST_TARGET}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ steps.profile.outputs.rust_target }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "build-${{ steps.profile.outputs.rust_target }}"
+
+      - name: Build iptv-rs binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"
+          RUST_LLD="$(rustc --print sysroot)/lib/rustlib/${HOST_TRIPLE}/bin/rust-lld"
+          export RUSTFLAGS="-C linker-flavor=ld.lld -C linker=${RUST_LLD}"
+          cargo build --release --locked --target "$RUST_TARGET"
+
+      - name: Pull official OpenWrt SDK and ImageBuilder images from ghcr.io
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull "$SDK_IMAGE" &
+          PID_SDK=$!
+          docker pull "$IB_IMAGE" &
+          PID_IB=$!
+          wait "$PID_SDK" "$PID_IB"
+
+      - name: Build iptv and luci-app-iptv packages with SDK container
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK_DIR/sdk-out/packages" "$WORK_DIR/sdk-out/keys"
+          chmod -R 777 "$WORK_DIR/sdk-out"
+
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/openwrt:/work/openwrt:ro" \
+            -v "$GITHUB_WORKSPACE/target/${RUST_TARGET}/release/iptv-rs:/work/iptv-rs:ro" \
+            -v "$GITHUB_WORKSPACE/LICENSE:/work/LICENSE:ro" \
+            -v "$WORK_DIR/sdk-out:/work/out" \
+            "$SDK_IMAGE" \
+            bash -euo pipefail -c '
+              [ ! -f ./Makefile ] && ./setup.sh
+              ./scripts/feeds update luci
+              rm -rf package/iptv package/luci-app-iptv
+              cp -a /work/openwrt/iptv package/iptv
+              cp -a /work/openwrt/luci-app-iptv package/luci-app-iptv
+              make defconfig
+
+              make package/iptv/compile \
+                IPTV_LOCAL_BIN=/work/iptv-rs \
+                IPTV_LOCAL_LICENSE=/work/LICENSE \
+                -j"$(nproc)" || \
+              make package/iptv/compile \
+                IPTV_LOCAL_BIN=/work/iptv-rs \
+                IPTV_LOCAL_LICENSE=/work/LICENSE \
+                -j1 V=s
+
+              make package/luci-app-iptv/compile \
+                IPTV_LOCAL_BIN=/work/iptv-rs \
+                IPTV_LOCAL_LICENSE=/work/LICENSE \
+                -j"$(nproc)" || \
+              make package/luci-app-iptv/compile \
+                IPTV_LOCAL_BIN=/work/iptv-rs \
+                IPTV_LOCAL_LICENSE=/work/LICENSE \
+                -j1 V=s
+
+              find bin/packages -type f \
+                \( -name "iptv-*.apk" -o -name "luci-app-iptv-*.apk" -o -name "iptv_*.ipk" -o -name "luci-app-iptv_*.ipk" \) \
+                -exec cp -a {} /work/out/packages/ \;
+
+              [ -f public-key.pem ] && cp -a public-key.pem /work/out/keys/local-sdk.pem
+              [ -f key-build.pub ] && cp -a key-build.pub /work/out/keys/
+              ls -la /work/out/packages /work/out/keys
+            '
+
+      - name: Build firmware with ImageBuilder container
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK_DIR/ib-files/etc/uci-defaults" "$WORK_DIR/ib-out"
+          chmod 777 "$WORK_DIR/ib-out"
+
+          cat > "$WORK_DIR/ib-files/etc/uci-defaults/99-set-lan-ip" <<EOF
+          #!/bin/sh
+
+          uci set network.lan.ipaddr='$LAN_IP'
+          uci set network.lan.netmask='255.255.255.0'
+          uci commit network
+
+          exit 0
+          EOF
+          chmod 755 "$WORK_DIR/ib-files/etc/uci-defaults/99-set-lan-ip"
+          chmod -R a+rX "$WORK_DIR/ib-files"
+
+          docker run --rm \
+            -e PROFILE="$PROFILE" \
+            -e PACKAGES="$PACKAGES" \
+            -v "$WORK_DIR/sdk-out:/work/sdk-out:ro" \
+            -v "$WORK_DIR/ib-files:/work/files:ro" \
+            -v "$WORK_DIR/ib-out:/work/out" \
+            "$IB_IMAGE" \
+            bash -euo pipefail -c '
+              [ ! -f ./Makefile ] && ./setup.sh
+              mkdir -p packages keys
+              cp -a /work/sdk-out/packages/. packages/
+              if [ -d /work/sdk-out/keys ] && [ -n "$(ls -A /work/sdk-out/keys)" ]; then
+                cp -a /work/sdk-out/keys/. keys/
+              fi
+              make image PROFILE="$PROFILE" PACKAGES="$PACKAGES" FILES=/work/files
+              cp -a bin/targets/. /work/out/
+            '
+
+      - name: Collect artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/openwrt-artifacts/targets" "$GITHUB_WORKSPACE/openwrt-artifacts/packages"
+          rsync -a "$WORK_DIR/ib-out/" "$GITHUB_WORKSPACE/openwrt-artifacts/targets/"
+          rsync -a "$WORK_DIR/sdk-out/packages/" "$GITHUB_WORKSPACE/openwrt-artifacts/packages/"
+          tar -C "$GITHUB_WORKSPACE/openwrt-artifacts" -czf "$GITHUB_WORKSPACE/openwrt-targets.tar.gz" targets
+          tar -C "$GITHUB_WORKSPACE/openwrt-artifacts" -czf "$GITHUB_WORKSPACE/openwrt-packages.tar.gz" packages
+
+      - name: Upload OpenWrt artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: openwrt-release-${{ env.OPENWRT_VERSION }}-${{ github.run_number }}
+          path: |
+            openwrt-targets.tar.gz
+            openwrt-packages.tar.gz
+          retention-days: 14
+
+      - name: Prepare release tag
+        if: ${{ github.event.inputs.publish_release == 'true' }}
+        run: |
+          echo "RELEASE_TAG=openwrt-${OPENWRT_VERSION}-$(date -u +%Y%m%d)-${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+
+      - name: Publish GitHub release
+        if: ${{ github.event.inputs.publish_release == 'true' }}
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ${{ env.RELEASE_TAG }}
+          files: |
+            openwrt-targets.tar.gz
+            openwrt-packages.tar.gz
