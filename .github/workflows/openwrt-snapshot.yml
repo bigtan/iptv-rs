@@ -120,7 +120,7 @@ jobs:
         run: |
           set -euo pipefail
           git clone --depth 1 --branch "$OPENWRT_REF" https://github.com/openwrt/openwrt.git "$OPENWRT_DIR"
-          TOOLS_HASH="$(git -C "$OPENWRT_DIR" rev-parse HEAD:tools HEAD:toolchain | sha256sum | awk '{print $1}')"
+          TOOLS_HASH="$(git -C "$OPENWRT_DIR" rev-parse HEAD:tools HEAD:toolchain HEAD:include | sha256sum | awk '{print $1}')"
           echo "tools_hash=${TOOLS_HASH}" >> "$GITHUB_OUTPUT"
 
       - name: Cache OpenWrt tools and toolchain
@@ -131,8 +131,9 @@ jobs:
             ${{ env.OPENWRT_DIR }}/staging_dir/host
             ${{ env.OPENWRT_DIR }}/staging_dir/hostpkg
             ${{ env.OPENWRT_DIR }}/staging_dir/toolchain-*
-          key: openwrt-toolchain-${{ env.OPENWRT_REF }}-${{ env.TARGET_KEY }}-${{ steps.openwrt_src.outputs.tools_hash }}
+          key: openwrt-toolchain-${{ env.OPENWRT_REF }}-${{ env.TARGET_KEY }}-${{ hashFiles(env.CONFIG_FILE) }}-${{ steps.openwrt_src.outputs.tools_hash }}
           restore-keys: |
+            openwrt-toolchain-${{ env.OPENWRT_REF }}-${{ env.TARGET_KEY }}-${{ hashFiles(env.CONFIG_FILE) }}-
             openwrt-toolchain-${{ env.OPENWRT_REF }}-${{ env.TARGET_KEY }}-
 
       - name: Cache OpenWrt downloads
@@ -182,6 +183,16 @@ jobs:
           CONFIG_PACKAGE_luci-app-iptv=y
           EOF
           make defconfig
+
+      - name: Refresh restored toolchain stamps
+        if: steps.toolchain_cache.outputs.cache-hit == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          find "$OPENWRT_DIR/staging_dir/host/stamp" \
+               "$OPENWRT_DIR/staging_dir/hostpkg/stamp" \
+               "$OPENWRT_DIR/staging_dir"/toolchain-*/stamp \
+               -type f -exec touch {} + 2>/dev/null || true
 
       - name: Add first-boot LAN IP override
         run: |
