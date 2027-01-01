@@ -175,16 +175,6 @@ jobs:
 
           IB_DL_BEFORE="$(find "$WORK_DIR/ib-dl" -type f -printf '%P:%s\n' 2>/dev/null | LC_ALL=C sort | sha256sum | awk '{print $1}')"
 
-          MIRROR_CANDIDATE="https://mirror.math.princeton.edu/pub/openwrt"
-          if curl -fsSI --http1.1 --max-time 4 \
-            "${MIRROR_CANDIDATE}/releases/${OPENWRT_VERSION}/targets/${TARGET}/${SUBTARGET}/profiles.json" \
-            >/dev/null 2>&1; then
-            OPENWRT_MIRROR="$MIRROR_CANDIDATE"
-          else
-            OPENWRT_MIRROR="https://downloads.cdn.openwrt.org"
-          fi
-          echo "Selected OpenWrt mirror: ${OPENWRT_MIRROR}"
-
           cat > "$WORK_DIR/ib-files/etc/uci-defaults/99-set-lan-ip" <<EOF
           #!/bin/sh
 
@@ -200,7 +190,6 @@ jobs:
           docker run --rm \
             -e PROFILE="$PROFILE" \
             -e PACKAGES="$PACKAGES" \
-            -e OPENWRT_MIRROR="$OPENWRT_MIRROR" \
             -v "$WORK_DIR/sdk-out:/work/sdk-out:ro" \
             -v "$WORK_DIR/ib-files:/work/files:ro" \
             -v "$WORK_DIR/ib-dl:/builder/dl" \
@@ -210,10 +199,7 @@ jobs:
               [ ! -f ./Makefile ] && ./setup.sh
               for repo_file in repositories repositories.conf; do
                 if [ -f "$repo_file" ]; then
-                  sed -i \
-                    -e "s|https://downloads.openwrt.org|${OPENWRT_MIRROR}|g" \
-                    -e "s|https://downloads.cdn.openwrt.org|${OPENWRT_MIRROR}|g" \
-                    "$repo_file"
+                  sed -i "s|https://downloads.openwrt.org|https://downloads.cdn.openwrt.org|g" "$repo_file"
                 fi
               done
               mkdir -p packages keys

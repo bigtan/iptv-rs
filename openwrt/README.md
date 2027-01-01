@@ -92,10 +92,10 @@ Two workflows are provided:
      official pre-baked `ghcr.io/openwrt/sdk` and `ghcr.io/openwrt/imagebuilder`
      containers over GitHub's internal network, pulled in parallel with
      `iptv-rs` compilation (sharing the same `Swatinem/rust-cache@v2` cache).
-   - Rewrites SDK `luci` feed URLs to `github.com/openwrt/*`, caches
+   - Rewrites SDK `luci` feed URLs to `github.com/openwrt/*`, uses
+     `downloads.cdn.openwrt.org` for ImageBuilder package feeds, and caches
      ImageBuilder's `/builder/dl` package cache conditionally via
-     `actions/cache/restore@v5` + `save@v5`, and prefers a fast US mirror
-     (`mirror.math.princeton.edu`) with `downloads.cdn.openwrt.org` fallback.
+     `actions/cache/restore@v5` + `save@v5`.
    - Uses concise ImageBuilder profile files under `openwrt/profiles/` (edit
      `PACKAGES` to add `pkg-name` or remove `-pkg-name`):
      - `openwrt/profiles/glinet-gl-mt6000.conf` (default, supported in `25.12.7`).
